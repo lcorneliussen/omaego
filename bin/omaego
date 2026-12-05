@@ -1607,6 +1607,659 @@ def open_url(url=None, incognito=False):
         launch(target, new_window=True)
 
 
+# --- agent browser sessions -------------------------------------------------------
+#
+# `omaego browse` hands an agent a browser it can drive, signed in as one ego,
+# without touching that ego's own windows: the ego's profile is copied (a
+# reflink on btrfs, so it is instant and costs no space until it diverges) into
+# a session of its own, and the ego's browser runs that copy - headless unless
+# asked otherwise - with Chrome's DevTools protocol on a port only this machine
+# can reach. Several agents can work in one ego at once, each in its copy.
+# The same browser and the same keyring secret, so every cookie decrypts.
+#
+# Driving it needs no library: a minimal WebSocket client speaks the DevTools
+# protocol, and the commands (open, snapshot, click, type, press, shot, eval)
+# are what an agent calls from a shell.
+
+BROWSE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omaego/browse"
+# Left out of an agent's copy: caches it rebuilds, the tabs the ego had open
+# (a copy that restored them would load every one), and extensions - a password
+# manager filling forms in an agent's session is not something to start
+# unasked.
+BROWSE_SKIP = {
+    "Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
+    "GrShaderCache", "ShaderCache", "Service Worker", "blob_storage",
+    "Sessions", "Session Storage", "Current Session", "Current Tabs",
+    "Last Session", "Last Tabs", "Extensions", "Extension State",
+    "Local Extension Settings", "Sync Extension Settings", "Extension Rules",
+    "Extension Scripts", "Managed Extension Settings", "Download Service",
+    "optimization_guide_model_store", "Crashpad", "LOCK", "lockfile",
+}
+# SQLite files copied through the backup API, so a running ego's database is
+# read as one consistent snapshot rather than mid-write. immutable=1 because the
+# browser holds them in exclusive locking mode.
+BROWSE_SQLITE = ["Cookies", "Network/Cookies", "Login Data", "Web Data", "History"]
+
+
+def _browse_copy(ego, dest):
+    import sqlite3
+    src = ego["data_dir"]
+    sub = ego.get("profile_dir", "Default")
+    dest.mkdir(parents=True)
+    os.chmod(dest, 0o700)
+    if (src / "Local State").exists():
+        shutil.copy2(src / "Local State", dest / "Local State")
+    (dest / sub).mkdir()
+    for entry in (src / sub).iterdir():
+        if entry.name in BROWSE_SKIP or entry.name.startswith("Singleton"):
+            continue
+        subprocess.run(["cp", "-a", "--reflink=auto", str(entry), str(dest / sub)],
+                       capture_output=True)
+    for rel in BROWSE_SQLITE:
+        f = src / sub / rel
+        if not f.is_file():
+            continue
+        out = dest / sub / rel
+        for leftover in (out, out.with_name(out.name + "-journal")):
+            leftover.unlink(missing_ok=True)
+        try:
+            s = sqlite3.connect(f"file:{f}?immutable=1", uri=True)
+            d = sqlite3.connect(out)
+            s.backup(d)
+            d.close()
+            s.close()
+        except sqlite3.Error as e:
+            log(f"browse: {rel}: {e}")
+
+
+def _browse_sessions():
+    out = []
+    for f in sorted(BROWSE_DIR.glob("*/session.json")):
+        try:
+            s = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        s["alive"] = _pid_alive(s.get("pid"))
+        out.append(s)
+    return out
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _browse_session(sid):
+    f = BROWSE_DIR / sid / "session.json"
+    try:
+        s = json.loads(f.read_text())
+    except (OSError, ValueError):
+        raise SystemExit(f"no browse session {sid!r} (see: omaego browse list)")
+    if not _pid_alive(s.get("pid")):
+        raise SystemExit(f"browse session {sid} is not running any more - "
+                         f"omaego browse stop {sid}, then start another")
+    return s
+
+
+def _browse_ego(word):
+    """An ego by slug or name, or the ego a rule gives a URL."""
+    egos = profiles()
+    if word in egos:
+        return egos[word]
+    hit = next((e for e in egos.values() if e["name"].lower() == word.lower()), None)
+    if hit:
+        return hit
+    if re.match(r"https?://", word):
+        rule = match_rule(word, None)
+        want = (rule or {}).get("profile")
+        hit = next((e for e in egos.values()
+                    if want and want.lower() in (e["name"].lower(), e["slug"])), None)
+        if hit:
+            return hit
+        raise SystemExit(f"no rule says which ego {word} belongs to - name one: "
+                         f"omaego browse start <ego> {word}")
+    raise SystemExit(f"unknown ego {word!r} (have: {', '.join(sorted(egos))})")
+
+
+def browse_start(word, url=None, visible=False):
+    ego = _browse_ego(word)
+    eng = ego["engine"]
+    if not shutil.which(eng["command"]):
+        raise SystemExit(f"{eng['name']} is not installed")
+    BROWSE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(BROWSE_DIR, 0o700)
+    n = 1
+    while (BROWSE_DIR / f"{ego['slug']}-{n}").exists():
+        n += 1
+    sid = f"{ego['slug']}-{n}"
+    root = BROWSE_DIR / sid
+    data = root / "data"
+    root.mkdir()
+    os.chmod(root, 0o700)
+    _browse_copy(ego, data)
+    cmd = [eng["command"], f"--user-data-dir={data}",
+           "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+           # The ego's cookies are encrypted with the keyring's secret; a
+           # headless browser would otherwise pick a store of its own.
+           "--password-store=gnome-libsecret",
+           f"--class=omaego-agent-{ego['slug']}", "--window-size=1280,900"]
+    sub = ego.get("profile_dir", "Default")
+    if sub != "Default":
+        cmd.append(f"--profile-directory={sub}")
+    if not visible:
+        cmd.append("--headless=new")
+    cmd.append("about:blank")
+    logf = open(root / "browser.log", "w")
+    p = subprocess.Popen(cmd, start_new_session=True, env=session_env(),
+                         stdin=subprocess.DEVNULL, stdout=logf, stderr=logf)
+    port_file = data / "DevToolsActivePort"
+    end = time.monotonic() + 30
+    while time.monotonic() < end and p.poll() is None:
+        try:
+            port = int(port_file.read_text().split()[0])
+            break
+        except (OSError, ValueError, IndexError):
+            time.sleep(0.1)
+    else:
+        p.kill()
+        raise SystemExit(f"{eng['short']} did not start for {ego['name']}; "
+                         f"see {root / 'browser.log'}")
+    s = {"id": sid, "ego": ego["slug"], "name": ego["name"], "browser": eng["short"],
+         "pid": p.pid, "port": port, "headless": not visible,
+         "started": int(time.time())}
+    (root / "session.json").write_text(json.dumps(s))
+    if url:
+        browse_open(s, url)
+    return s
+
+
+def browse_stop(sid):
+    root = BROWSE_DIR / sid
+    try:
+        s = json.loads((root / "session.json").read_text())
+    except (OSError, ValueError):
+        s = {}
+    pid = s.get("pid")
+    if _pid_alive(pid):
+        import signal
+        try:
+            os.killpg(int(pid), signal.SIGTERM)
+        except OSError:
+            pass
+        end = time.monotonic() + 5
+        while _pid_alive(pid) and time.monotonic() < end:
+            time.sleep(0.1)
+        if _pid_alive(pid):
+            try:
+                os.killpg(int(pid), signal.SIGKILL)
+            except OSError:
+                pass
+    # Only ever a copy: the ego's own data dir is never under BROWSE_DIR.
+    if root.parent == BROWSE_DIR and root.is_dir():
+        shutil.rmtree(root, ignore_errors=True)
+
+
+class _CDP:
+    """Just enough WebSocket (RFC 6455, client side) for Chrome's DevTools
+    protocol on 127.0.0.1: text frames, masking, fragments, ping."""
+
+    def __init__(self, ws_url, timeout=30):
+        import base64
+        import socket
+        u = urlsplit(ws_url)
+        self.sock = socket.create_connection((u.hostname, u.port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\n"
+                           f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                          .encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise SystemExit("the browser closed the DevTools connection")
+            head += chunk
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise SystemExit("the browser refused the DevTools connection")
+        self.buf = head.split(b"\r\n\r\n", 1)[1]
+        self.n = 0
+
+    def _read(self, k):
+        while len(self.buf) < k:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise SystemExit("the browser closed the DevTools connection")
+            self.buf += chunk
+        out, self.buf = self.buf[:k], self.buf[k:]
+        return out
+
+    def _frame(self, opcode, payload):
+        import struct
+        head = bytes([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def _message(self):
+        import struct
+        parts = []
+        while True:
+            b0, b1 = self._read(2)
+            opcode, n = b0 & 0x0F, b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            payload = self._read(n)
+            if opcode == 0x9:
+                self._frame(0xA, payload)
+                continue
+            if opcode == 0x8:
+                raise SystemExit("the browser closed the DevTools connection")
+            parts.append(payload)
+            if b0 & 0x80:
+                return b"".join(parts).decode("utf-8", "replace")
+
+    def call(self, method, **params):
+        self.n += 1
+        self._frame(0x1, json.dumps({"id": self.n, "method": method,
+                                     "params": params}).encode())
+        while True:
+            msg = json.loads(self._message())
+            if msg.get("id") == self.n:
+                if "error" in msg:
+                    raise SystemExit(f"{method}: {msg['error'].get('message')}")
+                return msg.get("result", {})
+
+    def eval(self, expr):
+        r = self.call("Runtime.evaluate", expression=expr, returnByValue=True,
+                      awaitPromise=True)
+        if r.get("exceptionDetails"):
+            d = r["exceptionDetails"]
+            raise SystemExit("page script failed: " + str(
+                (d.get("exception") or {}).get("description") or d.get("text")))
+        return (r.get("result") or {}).get("value")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _browse_page(s):
+    """A DevTools connection to the session's page (its first tab)."""
+    from urllib.request import Request, urlopen
+    base = f"http://127.0.0.1:{s['port']}"
+    tabs = json.loads(urlopen(f"{base}/json/list", timeout=10).read())
+    page = next((t for t in tabs if t.get("type") == "page"), None)
+    if page is None:
+        page = json.loads(urlopen(Request(f"{base}/json/new?about:blank", method="PUT"),
+                                  timeout=10).read())
+    return _CDP(page["webSocketDebuggerUrl"])
+
+
+def _browse_settle(c, timeout=30):
+    """Wait until the page has loaded, and a moment more for what it does then."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            if c.eval("document.readyState") == "complete":
+                break
+        except SystemExit:
+            pass                      # navigating: the old context went away
+        time.sleep(0.15)
+    time.sleep(0.3)
+
+
+def _browse_where(c):
+    return c.eval("({title: document.title, url: location.href})")
+
+
+def browse_open(s, url):
+    c = _browse_page(s)
+    try:
+        c.call("Page.enable")
+        r = c.call("Page.navigate", url=url)
+        if r.get("errorText"):
+            raise SystemExit(f"could not open {url}: {r['errorText']}")
+        _browse_settle(c)
+        return _browse_where(c)
+    finally:
+        c.close()
+
+
+SNAPSHOT_JS = r"""(() => {
+  const sel = 'a[href],button,input:not([type=hidden]),select,textarea,summary,' +
+    '[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=radio],' +
+    '[role=option],[role=switch],[role=combobox],[role=textbox],[contenteditable=""],' +
+    '[contenteditable=true],[onclick]';
+  document.querySelectorAll('[data-omaego-ref]').forEach(e => e.removeAttribute('data-omaego-ref'));
+  const out = [];
+  let n = 0;
+  for (const el of document.querySelectorAll(sel)) {
+    const r = el.getBoundingClientRect(), st = getComputedStyle(el);
+    if (!r.width || !r.height || st.visibility === 'hidden' || st.display === 'none') continue;
+    const ref = 'e' + (++n);
+    el.setAttribute('data-omaego-ref', ref);
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role') || (tag === 'a' ? 'link' :
+                 tag === 'input' ? (el.type || 'text') : tag);
+    const name = (el.getAttribute('aria-label') || el.innerText || el.placeholder ||
+                  el.title || el.alt || el.name || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    let extra = '';
+    if ((tag === 'input' || tag === 'textarea') && el.type !== 'password' && el.value)
+      extra += ' value=' + JSON.stringify(el.value.slice(0, 60));
+    if (el.type === 'checkbox' || el.type === 'radio') extra += el.checked ? ' checked' : '';
+    if (tag === 'a') extra += ' -> ' + (el.getAttribute('href') || '').slice(0, 100);
+    if (el.disabled) extra += ' disabled';
+    out.push('[' + ref + '] ' + role + ' ' + JSON.stringify(name) + extra);
+    if (n >= 400) break;
+  }
+  const text = (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n');
+  return {title: document.title, url: location.href, elements: out,
+          text: text.length > 6000 ? text.slice(0, 6000) + '\n…' : text};
+})()"""
+
+
+def browse_snapshot(s):
+    c = _browse_page(s)
+    try:
+        return c.eval(SNAPSHOT_JS)
+    finally:
+        c.close()
+
+
+def _browse_refs(c, ref):
+    """Make sure ref exists: a page nobody has taken a snapshot of yet (right
+    after start <url>, or after a navigation) gets its refs here. Same
+    numbering a snapshot gives, so refs read off the page still match."""
+    if not c.eval(f"!!document.querySelector('[data-omaego-ref=\"{ref}\"]')"):
+        c.eval(SNAPSHOT_JS)
+
+
+def _browse_element(c, ref):
+    """The centre of a snapshot's element, scrolled into view."""
+    _browse_refs(c, ref)
+    at = c.eval(f"""(() => {{
+      const el = document.querySelector('[data-omaego-ref="{ref}"]');
+      if (!el) return null;
+      el.scrollIntoView({{block: 'center', inline: 'center'}});
+      const r = el.getBoundingClientRect();
+      return {{x: r.left + r.width / 2, y: r.top + r.height / 2}};
+    }})()""")
+    if not at:
+        raise SystemExit(f"no element {ref} on this page - take a new snapshot")
+    return at
+
+
+def browse_click(s, ref):
+    if not re.fullmatch(r"e\d+", ref):
+        raise SystemExit(f"click takes a ref from the snapshot, like e3 (not {ref!r})")
+    c = _browse_page(s)
+    try:
+        at = _browse_element(c, ref)
+        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+            c.call("Input.dispatchMouseEvent", type=kind, x=at["x"], y=at["y"],
+                   button="left", clickCount=1)
+        _browse_settle(c)
+        return _browse_where(c)
+    finally:
+        c.close()
+
+
+KEYS = {"Enter": 13, "Tab": 9, "Escape": 27, "Backspace": 8, "Delete": 46,
+        "ArrowUp": 38, "ArrowDown": 40, "ArrowLeft": 37, "ArrowRight": 39,
+        "Home": 36, "End": 35, "PageUp": 33, "PageDown": 34, "Space": 32}
+
+
+def _browse_key(c, key):
+    if key not in KEYS:
+        raise SystemExit(f"press takes one of: {', '.join(KEYS)}")
+    text = {"Enter": "\r", "Space": " "}.get(key)
+    for kind in ("keyDown", "keyUp"):
+        c.call("Input.dispatchKeyEvent", type=kind if kind == "keyUp" or not text else "keyDown",
+               key=" " if key == "Space" else key, code=key,
+               windowsVirtualKeyCode=KEYS[key], nativeVirtualKeyCode=KEYS[key],
+               **({"text": text} if text and kind == "keyDown" else {}))
+
+
+def browse_type(s, ref, text, submit=False):
+    if not re.fullmatch(r"e\d+", ref):
+        raise SystemExit(f"type takes a ref from the snapshot, like e3 (not {ref!r})")
+    c = _browse_page(s)
+    try:
+        _browse_refs(c, ref)
+        ok = c.eval(f"""(() => {{
+          const el = document.querySelector('[data-omaego-ref="{ref}"]');
+          if (!el) return false;
+          el.scrollIntoView({{block: 'center'}});
+          el.focus();
+          if ('value' in el) {{ el.value = ''; el.dispatchEvent(new Event('input', {{bubbles: true}})); }}
+          else if (el.isContentEditable) el.textContent = '';
+          return true;
+        }})()""")
+        if not ok:
+            raise SystemExit(f"no element {ref} on this page - take a new snapshot")
+        c.call("Input.insertText", text=text)
+        if submit:
+            _browse_key(c, "Enter")
+        _browse_settle(c, timeout=30 if submit else 3)
+        return _browse_where(c)
+    finally:
+        c.close()
+
+
+def browse_press(s, key):
+    c = _browse_page(s)
+    try:
+        _browse_key(c, key)
+        _browse_settle(c)
+        return _browse_where(c)
+    finally:
+        c.close()
+
+
+def browse_shot(s, out=None):
+    import base64
+    c = _browse_page(s)
+    try:
+        png = base64.b64decode(c.call("Page.captureScreenshot", format="png")["data"])
+    finally:
+        c.close()
+    path = Path(out) if out else BROWSE_DIR / s["id"] / f"shot-{int(time.time() * 1000)}.png"
+    path.write_bytes(png)
+    return path
+
+
+def browse_eval(s, expr):
+    c = _browse_page(s)
+    try:
+        return c.eval(expr)
+    finally:
+        c.close()
+
+
+def browse_remote(machine, args, binary=False):
+    """Run `omaego browse ARGS` on another machine over the shared ssh
+    connection, in a login shell (omaego is often in ~/.local/bin)."""
+    import shlex
+    remote = 'exec "${SHELL:-/bin/sh}" -l -c ' + shlex.quote(shlex.join(["omaego", "browse", *args]))
+    return subprocess.run(["ssh", "-T", *ssh_mux(machine), "-o", "BatchMode=yes",
+                           machine, remote], capture_output=True, text=not binary)
+
+
+def browse_remote_cat(machine, path):
+    """A file's bytes from another machine (a screenshot the session took)."""
+    import shlex
+    r = subprocess.run(["ssh", "-T", *ssh_mux(machine), "-o", "BatchMode=yes",
+                        machine, "cat " + shlex.quote(path)], capture_output=True)
+    if r.returncode != 0:
+        raise SystemExit(f"could not fetch {path} from {machine}")
+    return r.stdout
+
+
+def _browse_forward(machine, args, prefix_ids=False):
+    r = browse_remote(machine, args)
+    out = r.stdout
+    if prefix_ids and r.returncode == 0:
+        # Ids from there carry the machine, so every later command finds it.
+        out = re.sub(r'("id": ")', rf'\1{machine}/', out) if out.lstrip().startswith(("{", "[")) \
+            else re.sub(r"^(\S+-\d+)", rf"{machine}/\1", out, flags=re.M)
+    sys.stdout.write(out)
+    sys.stderr.write(r.stderr)
+    return r.returncode
+
+
+BROWSE_USAGE = """omaego browse - a browser an agent drives, signed in as one ego
+
+  omaego browse start <ego|url> [url] [--visible]
+                       copy the ego's profile and run its browser on the copy,
+                       headless unless --visible. A URL alone picks the ego
+                       its rule names. Prints the session id.
+  omaego browse list   running sessions
+  omaego browse open <id> <url>
+  omaego browse snapshot <id>
+                       title, URL, the page's text, and every element you can
+                       act on, each with a ref: [e3] button "Sign in"
+  omaego browse click <id> <ref>
+  omaego browse type <id> <ref> <text> [--submit]
+  omaego browse press <id> Enter|Tab|Escape|ArrowDown|…
+  omaego browse shot <id> [-o file.png]
+  omaego browse eval <id> <javascript>
+  omaego browse stop <id>|--all
+                       end the session and delete its copy (never the ego)
+
+On another machine: add --on <machine> to start, list and stop --all (or set
+OMAEGO_BROWSE_ON). The browser and the ego's profile stay on that machine;
+the session id comes back as <machine>/<id>, and every command given such an
+id runs there over ssh. shot copies the PNG back here. This is how an agent on
+a Mac drives the egos on an Omarchy machine: the Mac needs only this script.
+
+Refs come from the latest snapshot; take a new one after the page changes.
+--json on start, list and snapshot prints JSON."""
+
+
+def browse_main(args, want_json):
+    flags = {a for a in args if a in ("--visible", "--submit", "--all", "--json")}
+    pos = [a for a in args if a not in flags]
+    on = os.environ.get("OMAEGO_BROWSE_ON") or None
+    if "--on" in pos:
+        i = pos.index("--on")
+        on = pos[i + 1] if i + 1 < len(pos) else None
+        del pos[i:i + 2]
+    out_file = None
+    if "-o" in pos:
+        i = pos.index("-o")
+        out_file = pos[i + 1] if i + 1 < len(pos) else None
+        del pos[i:i + 2]
+    sub = pos[0] if pos else "help"
+    rest = pos[1:]
+
+    def need(k, what):
+        if len(rest) < k:
+            raise SystemExit(f"usage: omaego browse {sub} {what}")
+
+    def where(w):
+        print(f"{w.get('title') or '(no title)'}\n{w.get('url')}")
+
+    if sub in ("help", "-h", "--help"):
+        print(BROWSE_USAGE)
+        return 0
+    passed = sorted(flags - {"--all"}) if sub != "stop" else sorted(flags)
+    # Elsewhere: start, list and stop --all go where --on says; any command
+    # whose id names a machine goes there.
+    if on and sub in ("start", "list") or (on and sub == "stop" and "--all" in flags):
+        return _browse_forward(on, [sub, *rest, *passed], prefix_ids=sub != "stop")
+    if rest and "/" in rest[0] and sub not in ("start", "list"):
+        machine, lid = rest[0].split("/", 1)
+        if sub == "shot":
+            r = browse_remote(machine, ["shot", lid])
+            if r.returncode != 0:
+                sys.stderr.write(r.stderr)
+                return r.returncode
+            there = r.stdout.strip().splitlines()[-1]
+            png = browse_remote_cat(machine, there)
+            here = Path(out_file) if out_file else BROWSE_DIR / "shots" / Path(there).name
+            here.parent.mkdir(parents=True, exist_ok=True)
+            here.write_bytes(png)
+            print(here)
+            return 0
+        return _browse_forward(machine, [sub, lid, *rest[1:], *passed])
+    if sub == "start":
+        need(1, "<ego|url> [url] [--visible]")
+        word, url = rest[0], (rest[1] if len(rest) > 1 else None)
+        if url is None and re.match(r"https?://", word):
+            url = word
+        s = browse_start(word, url, visible="--visible" in flags)
+        if want_json:
+            print(json.dumps(s))
+        else:
+            print(s["id"])
+            print(f"  {s['name']} in {s['browser']}"
+                  f"{', headless' if s['headless'] else ''}, a copy of its profile")
+        return 0
+    if sub == "list":
+        rows = _browse_sessions()
+        if want_json:
+            print(json.dumps(rows))
+            return 0
+        for r in rows:
+            age = int((time.time() - r.get("started", 0)) / 60)
+            print(f"{r['id']:<20} {r['name']:<16} {r['browser']:<9} "
+                  f"{'running' if r['alive'] else 'stopped'}, {age} min")
+        if not rows:
+            print("no browse sessions")
+        return 0
+    if sub == "stop":
+        ids = [r["id"] for r in _browse_sessions()] if "--all" in flags else rest
+        if not ids:
+            raise SystemExit("usage: omaego browse stop <id>|--all")
+        for sid in ids:
+            browse_stop(sid)
+            print(f"stopped {sid}")
+        return 0
+    need(1, "<id> …")
+    s = _browse_session(rest[0])
+    if sub == "open":
+        need(2, "<id> <url>")
+        where(browse_open(s, rest[1]))
+    elif sub == "snapshot":
+        snap = browse_snapshot(s)
+        if want_json:
+            print(json.dumps(snap))
+        else:
+            where(snap)
+            print("\n" + snap["text"].strip() + "\n")
+            print("\n".join(snap["elements"]) or "(nothing to act on)")
+    elif sub == "click":
+        need(2, "<id> <ref>")
+        where(browse_click(s, rest[1]))
+    elif sub == "type":
+        need(3, "<id> <ref> <text> [--submit]")
+        where(browse_type(s, rest[1], " ".join(rest[2:]), submit="--submit" in flags))
+    elif sub == "press":
+        need(2, "<id> <key>")
+        where(browse_press(s, rest[1]))
+    elif sub == "shot":
+        print(browse_shot(s, out_file))
+    elif sub == "eval":
+        need(2, "<id> <javascript>")
+        print(json.dumps(browse_eval(s, " ".join(rest[1:])), indent=1))
+    else:
+        raise SystemExit(f"unknown: omaego browse {sub}\n\n{BROWSE_USAGE}")
+    return 0
+
+
 # --- desktop entries --------------------------------------------------------
 
 def write_desktop_entries():
@@ -3857,6 +4510,9 @@ jar and sync account. A workspace usually belongs to one ego. A link always
 opens on the workspace you are on - never by switching desktops.
 
   omaego <url>           route a URL (this is what the desktop entry calls)
+  omaego browse …         a browser an agent drives, signed in as one ego, on a
+                         copy of its profile; here or --on another machine
+                         (omaego browse help)
   omaego version [--check]
                          this omaego's version, and whether a newer one is out
                          (--check asks GitHub now; otherwise at most daily)
@@ -3944,7 +4600,7 @@ Rules: ~/.config/omaego/rules.toml
 
 # Read-only queries the bar widget polls several times a minute. Logging them
 # would churn the routing history out of the log's size cap within the hour.
-QUIET = {"space", "here", "list", "default", "engine", "panel", "highlight", "version",
+QUIET = {"space", "here", "list", "default", "engine", "panel", "highlight", "version", "browse",
          "--help", "-h"}
 # The same, for what the panel starts by itself.
 QUIET_PAIRS = {("remote", "warm")}
@@ -3953,6 +4609,10 @@ QUIET_PAIRS = {("remote", "warm")}
 def main(argv):
     if not (argv and (argv[0] in QUIET or tuple(argv[:2]) in QUIET_PAIRS)):
         log(f"argv={argv}")
+    # Before any flag handling: browse passes text to type, which may look
+    # like a flag or a URL, and its own options.
+    if argv[:1] == ["browse"]:
+        return browse_main(argv[1:], "--json" in argv)
 
     # Callers probe browsers with --help (omarchy-launch-browser greps it to
     # detect Firefox); never treat a flag as a URL.

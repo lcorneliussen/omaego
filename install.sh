@@ -80,6 +80,17 @@ else
   say "    menu (omarchy-menu-select, Omarchy 4) or walker"
 fi
 
+echo "agent skills:"
+# omaego-browse teaches agents to work in the user's signed-in egos. Linked,
+# not copied, into each agent's skills folder that exists, so a pull updates it.
+skills=0
+for dir in "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.agents/skills"; do
+  [ -d "$dir" ] || continue
+  link "$REPO/skills/omaego-browse" "$dir/omaego-browse"
+  skills=1
+done
+[ "$skills" = 1 ] || say "no agent skills folder (~/.claude/skills, ~/.codex/skills, ~/.agents/skills)"
+
 if [ "${1:-}" = "--with-plugin" ]; then
   echo "bar widget:"
   # The widget is its own repository, installed the way omarchy installs any

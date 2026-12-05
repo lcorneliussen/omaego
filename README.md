@@ -512,6 +512,45 @@ session = "compose"
 
 Gateways also take `port`, `path` and a fixed `url`; TUIs take `command`.
 
+## Agents in your signed-in egos
+
+`omaego browse` gives an agent a browser signed in as one ego, without touching
+your windows: the ego's profile is copied (a reflink on btrfs: instant, no
+space until it changes) and the ego's own browser runs the copy, headless, with
+Chrome's DevTools protocol on a port only this machine can reach. Several
+agents can work in one ego at once, each in its own copy; `stop` deletes it.
+
+```bash
+omaego browse start acme https://portal.acme.example.com    # -> acme-1
+omaego browse snapshot acme-1     # page text, and refs to act on: [e3] button "Save"
+omaego browse click acme-1 e3
+omaego browse type acme-1 e5 "printer on fire" --submit
+omaego browse shot acme-1         # a PNG
+omaego browse stop acme-1
+```
+
+A URL alone picks the ego your rules name. Commands are plain shell, so any
+agent can use them - no browser extension, no plugin, nothing beyond Python's
+standard library. Extensions are left out of the copy, so a password manager
+never fills anything in an agent's session; an ego that is signed out stays
+signed out until you sign in yourself.
+
+**From a Mac.** The browser and the profile stay on the Omarchy machine:
+`omaego browse start acme --on <machine>` starts it there over ssh and returns
+`<machine>/acme-1`, and every command given that id runs there; screenshots
+come back. The Mac needs only a checkout with `bin/omaego` on its PATH and
+Python 3.11 or newer (`OMAEGO_BROWSE_ON=<machine>` saves the `--on`).
+
+`install.sh` links the **omaego-browse** skill into `~/.claude/skills`,
+`~/.codex/skills` and `~/.agents/skills` where they exist. It tells an agent
+how to pick the ego, to delegate one sub-agent per ego, to ask before anything
+that sends, buys or deletes, and never to sign in itself.
+
+Two things to know: Chrome writes new cookies to disk about every 30 seconds,
+so a copy started right after you signed in can miss that sign-in; and a few
+sites rotate a session token when it is used, which can sign out your own
+window after an agent used the copy.
+
 ## The bar widget
 
 The label shows the ego owning the current workspace, dimmed when there is none
