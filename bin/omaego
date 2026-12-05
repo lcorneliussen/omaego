@@ -84,17 +84,20 @@ DESKTOP_DIR = Path.home() / ".local/share/applications"
 #   proc    process name, for "is it still running"
 #   prefs   profile preferences an ego needs set, where the browser's default
 #           gets in omaego's way (seed_prefs)
+#   keyring the "application" its "<Name> Safe Storage" keyring entry carries;
+#           where known, an ego moved between two such browsers keeps its
+#           sign-ins (carry_logins)
 ENGINES = {
     "google-chrome.desktop": {
         "command": "google-chrome-stable", "name": "Google Chrome",
         "short": "Chrome", "config": Path.home() / ".config/google-chrome",
         "class": "google-chrome", "app": "chrome-", "proc": "chrome",
-        "icon": "google-chrome"},
+        "icon": "google-chrome", "keyring": "chrome"},
     "chromium.desktop": {
         "command": "chromium", "name": "Chromium",
         "short": "Chromium", "config": Path.home() / ".config/chromium",
         "class": "chromium", "app": "chrome-", "proc": "chromium",
-        "icon": "chromium"},
+        "icon": "chromium", "keyring": "chromium"},
     "brave-browser.desktop": {
         "command": "brave", "name": "Brave",
         "short": "Brave",
@@ -493,6 +496,123 @@ def ego_running(data_dir):
     return Path(f"/proc/{pid}").exists()
 
 
+# --- carrying sign-ins to another browser --------------------------------------
+#
+# On Linux a Chromium-family browser encrypts cookies, saved passwords and its
+# own Google sign-in token ("v11" values) with AES-128-CBC under a key derived
+# from one secret in the keyring, "<Name> Safe Storage", which differs per
+# browser. Moving an ego's data dir to another browser therefore kept its
+# bookmarks but signed it out of everything. Same format on both sides, so it
+# is enough to make the new browser's key the old one's - or, where the new
+# browser already has a secret of its own, to encrypt each value again.
+
+# Where a profile keeps encrypted values: (file, table, column).
+ENCRYPTED = [("Cookies", "cookies", "encrypted_value"),
+             ("Network/Cookies", "cookies", "encrypted_value"),
+             ("Login Data", "logins", "password_value"),
+             ("Login Data For Account", "logins", "password_value"),
+             ("Web Data", "token_service", "encrypted_token")]
+
+
+def keyring_secret(app):
+    try:
+        r = subprocess.run(["secret-tool", "lookup", "application", app],
+                           capture_output=True, timeout=20)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    return r.stdout.strip() or None
+
+
+def _v11_key(secret):
+    import hashlib
+    return hashlib.pbkdf2_hmac("sha1", secret, b"saltysalt", 1, 16)
+
+
+def _aes(key, data, decrypt):
+    r = subprocess.run(["openssl", "enc", "-aes-128-cbc", *(["-d"] if decrypt else []),
+                        "-K", key.hex(), "-iv", (b" " * 16).hex()],
+                       input=data, capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def reencrypt_profile(prof, old_key, new_key):
+    """Every v11 value under prof, decrypted with old_key and encrypted with
+    new_key. Returns (moved, failed)."""
+    import sqlite3
+    moved = failed = 0
+    for rel, table, col in ENCRYPTED:
+        f = prof / rel
+        if not f.is_file():
+            continue
+        db = sqlite3.connect(f)
+        try:
+            # X'763131' is b"v11": the column is a BLOB, which never equals
+            # the text 'v11', so a text comparison matches nothing.
+            rows = db.execute(f"SELECT rowid, {col} FROM {table} "
+                              f"WHERE substr({col}, 1, 3) = X'763131'").fetchall()
+        except sqlite3.Error:
+            db.close()
+            continue
+        for rowid, blob in rows:
+            plain = _aes(old_key, bytes(blob[3:]), True)
+            again = _aes(new_key, plain, False) if plain is not None else None
+            if again is None:
+                failed += 1
+                continue
+            db.execute(f"UPDATE {table} SET {col} = ? WHERE rowid = ?",
+                       (b"v11" + again, rowid))
+            moved += 1
+        db.commit()
+        db.close()
+    return moved, failed
+
+
+def carry_logins(d, old, new):
+    """Keep an ego signed in across a move from browser old to new, its data
+    already in d. Returns a line saying what happened, or None when there was
+    nothing to do."""
+    if old["id"] == new["id"]:
+        return None
+    if not (old.get("keyring") and new.get("keyring")):
+        return (f"sign-ins stay behind: omaego does not know where "
+                f"{old['short'] if not old.get('keyring') else new['short']} "
+                f"keeps its key")
+    have = keyring_secret(old["keyring"])
+    if not have:
+        # Nothing was encrypted with a keyring secret (a "basic" store's v10
+        # values are readable by every browser), or the keyring is locked.
+        return None
+    mine = keyring_secret(new["keyring"])
+    if mine == have:
+        return f"sign-ins kept ({new['short']} already shares {old['short']}'s key)"
+    if mine is None:
+        # The new browser has encrypted nothing with a key of its own yet, so
+        # giving it the old one's costs nothing and carries every value as is.
+        r = subprocess.run(["secret-tool", "store", "--label",
+                            f"{new['short']} Safe Storage", "application", new["keyring"]],
+                           input=have, capture_output=True)
+        if r.returncode == 0 and keyring_secret(new["keyring"]) == have:
+            return f"sign-ins kept ({new['short']} now uses {old['short']}'s key)"
+        return f"sign-ins stay behind: could not store {new['short']}'s key"
+    if not shutil.which("openssl"):
+        return "sign-ins stay behind: openssl is needed to carry them over"
+    old_key, new_key = _v11_key(have), _v11_key(mine)
+    moved = failed = 0
+    for prof in [d / "Default", *sorted(d.glob("Profile *"))]:
+        if prof.is_dir():
+            m, f = reencrypt_profile(prof, old_key, new_key)
+            moved, failed = moved + m, failed + f
+    if failed:
+        return (f"sign-ins partly kept: {failed} of {moved + failed} values "
+                f"could not be decrypted, sign in to those sites again")
+    if not moved:
+        return None
+    return (f"sign-ins kept ({moved} value{'s' if moved != 1 else ''} "
+            f"encrypted again for {new['short']})")
+
+
 def set_engine(slug, eng, profile="keep"):
     """Move one ego to another browser. Returns the backup path, or None.
 
@@ -501,8 +621,9 @@ def set_engine(slug, eng, profile="keep"):
       "empty"          nothing - a fresh profile
       (dir, subdir)    a copy of a profile that browser already has
     Whatever it held before is kept under BACKUPS first. Bookmarks, history,
-    extensions and settings survive a "keep"; cookies and saved passwords do
-    not, because each browser encrypts them with its own keyring entry.
+    extensions and settings survive a "keep"; so do cookies, saved passwords
+    and the browser's own sign-in where carry_logins knows both browsers.
+    Returns (backup, what carry_logins said).
     """
     ego = profiles().get(slug)
     if not ego:
@@ -510,7 +631,7 @@ def set_engine(slug, eng, profile="keep"):
     d = ego["data_dir"]
     if profile == "keep" and eng["id"] == ego["engine"]["id"]:
         (d / ".engine").write_text(eng["id"] + "\n")
-        return None
+        return None, None
     if ego_running(d):
         raise SystemExit(f"{ego['name']} is open - close all its windows first")
     backup = None
@@ -545,11 +666,12 @@ def set_engine(slug, eng, profile="keep"):
     for stale in list(d.glob("Singleton*")) + list(d.glob("NativeMessagingHosts/*.json")):
         if stale.is_symlink():
             stale.unlink()
+    carried = carry_logins(d, ego["engine"], eng) if profile == "keep" else None
     (d / ".engine").write_text(eng["id"] + "\n")
     google_signin(eng)
     ensure_native_hosts(d, eng)
     write_desktop_entries()
-    return backup
+    return backup, carried
 
 
 def pick_engine(slug):
@@ -565,7 +687,8 @@ def pick_engine(slug):
     rows = []
     if eng["id"] != cur["id"]:
         rows.append((f"Keep {ego['name']}'s profile (bookmarks, history, "
-                     f"extensions; sign in again)", "keep"))
+                     f"extensions" + (", sign-ins" if cur.get("keyring") and eng.get("keyring")
+                                      else "; sign in again") + ")", "keep"))
     rows += [(f"Copy of {eng['short']}'s own profile: {nm}", (eng["config"], sub))
              for sub, nm in internal_profiles(eng["config"])]
     rows.append(("Empty profile", "empty"))
@@ -578,11 +701,12 @@ def pick_engine(slug):
                f"copied while it is open")
         return 1
     try:
-        backup = set_engine(slug, eng, profile)
+        backup, carried = set_engine(slug, eng, profile)
     except SystemExit as e:
         notify(str(e))
         return 1
     notify(f"{ego['name']} now runs in {eng['short']}"
+           + (f"; {carried}" if carried else "")
            + (f" - previous profile kept in {backup}" if backup else ""))
     return 0
 
@@ -4709,14 +4833,15 @@ def main(argv):
                 return 1
             was = egos[argv[1]]["engine"]
             empty = argv[3:4] == ["empty"]
-            backup = set_engine(argv[1], to, "empty" if empty else "keep")
+            backup, carried = set_engine(argv[1], to, "empty" if empty else "keep")
             print(f"{egos[argv[1]]['name']}: {was['short']} -> {to['short']}"
                   + (", empty profile" if empty else ""))
             if backup:
                 print(f"  previous profile kept in {backup}")
             if was["id"] != to["id"] and not empty:
-                print("  bookmarks, history, extensions and settings came along;")
-                print("  cookies and saved passwords did not - sign in again")
+                print("  bookmarks, history, extensions and settings came along")
+                print(f"  {carried}" if carried else
+                      "  cookies and saved passwords did not - sign in again")
             return 0
         print(f"default: {eng['name']}  ({eng['command']})  - {eng['source']}")
         for t in sorted(egos.values(), key=ego_sort_key()):

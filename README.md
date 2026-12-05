@@ -257,8 +257,13 @@ said when omaego took over, remembered in `~/.config/omaego/engine`. Chrome,
 Chromium, Brave and Edge can be the engine; Firefox cannot (no
 `--user-data-dir`, `--class` or `--app`). `omaego engine` shows which it is. To
 move to another, run `omarchy default browser <x>` and then `omaego setup`.
-An existing ego's data dir belongs to the browser that made it: logins do not
-carry over to a different engine. `urlrouter` and `chrome-webapp`
+That changes where new egos go; an existing ego stays in its browser until you
+move it with `omaego engine <ego> <browser>` (or the browser row on its card).
+Between Chrome and Chromium a move keeps the ego signed in: cookies, saved
+passwords and the browser's own Google sign-in come along, because omaego
+hands the new browser the old one's keyring key, or encrypts each value again
+where the new browser already has a key of its own. Other browsers need you to
+sign in again. `urlrouter` and `chrome-webapp`
 stay as compatibility symlinks so launchers written against the old names keep
 working — `omaego-webapp` still accepts `--profile=` as well as `--ego=`.
 
