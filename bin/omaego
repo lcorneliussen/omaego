@@ -136,13 +136,22 @@ def find_engine(word):
 
 
 def xdg_default_browser():
-    try:
-        env = {k: v for k, v in os.environ.items() if k != "BROWSER"}
-        return subprocess.run(["xdg-settings", "get", "default-web-browser"],
-                              capture_output=True, text=True, env=env,
-                              timeout=5).stdout.strip()
-    except Exception:
-        return ""
+    """The default browser's desktop entry. Omarchy's own answer first: it
+    reads mimeapps.list as the launchers do, where xdg-settings has been seen
+    to name cups.desktop on an Omarchy 4.6 desktop whose browser is Chrome."""
+    env = {k: v for k, v in os.environ.items() if k != "BROWSER"}
+    for cmd in (["omarchy-cmd-default-browser"],
+                ["xdg-settings", "get", "default-web-browser"]):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, env=env,
+                                 timeout=5).stdout.strip()
+        except Exception:
+            continue
+        if out.endswith(".desktop"):
+            return out
+    return ""
 
 
 def engine():
@@ -1604,10 +1613,14 @@ MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;
 """)
     dflt = default_slug()
     egos = profiles()
-    # omarchy-launch-webapp sends every default browser it does not recognise -
-    # omaego included - to chromium.desktop, keeps only the first token of its
-    # Exec= and appends --app=<url>. So that file has to be ours, and has to
-    # start with omaego-webapp. It shadows the real Chromium entry, so when
+    # omarchy-launch-webapp keeps only the first token of a browser entry's
+    # Exec= and appends --app=<url>. It uses the default browser's entry when
+    # that is a Chromium-family one, and otherwise - omaego included - the
+    # first of google-chrome.desktop, chromium.desktop it finds (Omarchy 4.6;
+    # before, chromium.desktop alone). So every browser entry of ours starts
+    # with omaego-webapp, which takes --app= as well as a plain URL: one that
+    # starts with `omaego launch` turns a web app into "pick an ego" and loses
+    # its URL. chromium.desktop shadows the real Chromium entry, so when
     # Chromium is the engine it doubles as the plain browser entry instead of
     # hiding the browser from the launcher.
     sibling = Path(me).parent / "omaego-webapp"
@@ -1662,7 +1675,7 @@ Categories=Network;WebBrowser;
 Type=Application
 Name={own['name']}
 Comment=Personal profile ({p['name']})
-Exec={me} launch {slug} %U
+Exec={webapp} %U
 Icon={own['icon']}
 Terminal=false
 StartupWMClass={p['wm_class']}
