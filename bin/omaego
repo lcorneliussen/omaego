@@ -3970,11 +3970,15 @@ def main(argv):
             return 0
         if sub == "new":
             # Interactive add, for the bar panel. An ego slug skips the picker -
-            # the panel asks from inside that ego's column.
+            # the panel asks from inside that ego's column - and a pattern
+            # skips the prompt: the panel asks for it inline, in the egocard.
             egos = profiles()
             ego = egos.get(argv[2]) if len(argv) > 2 else None
-            hint = f" for {ego['name']}" if ego else ""
-            pat = prompt_text(f"URL pattern{hint}, e.g. https://acme.example.com/*")
+            pat = argv[3].strip() if len(argv) > 3 else None
+            if pat is None:
+                hint = f" for {ego['name']}" if ego else ""
+                pat = (prompt_text(f"URL pattern{hint}, e.g. https://acme.example.com/*")
+                       or "").strip()
             if not pat:
                 return 0
             if ego is None:
@@ -3987,8 +3991,11 @@ def main(argv):
                     notify(f"a rule for {pat} already exists")
                     return 1
             RULES.parent.mkdir(parents=True, exist_ok=True)
+            # json.dumps: a pasted URL may carry a quote or a backslash, and a
+            # JSON string is a valid TOML basic string.
             with RULES.open("a") as f:
-                f.write(f'\n[[rule]]\nurl = "{pat}"\nprofile = "{ego["name"]}"\n')
+                f.write(f'\n[[rule]]\nurl = {json.dumps(pat)}\n'
+                        f'profile = {json.dumps(ego["name"])}\n')
             notify(f"{pat} -> {ego['name']}")
             return 0
 
