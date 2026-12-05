@@ -514,39 +514,46 @@ Gateways also take `port`, `path` and a fixed `url`; TUIs take `command`.
 
 ## Agents in your signed-in egos
 
-`omaego browse` gives an agent a browser signed in as one ego, without touching
-your windows: the ego's profile is copied (a reflink on btrfs: instant, no
-space until it changes) and the ego's own browser runs the copy, headless, with
-Chrome's DevTools protocol on a port only this machine can reach. Several
-agents can work in one ego at once, each in its own copy; `stop` deletes it.
+`omaego browse` sets up a browser signed in as one ego and hands it to an
+agent's own browser tool - chrome-devtools-mcp, Playwright, Puppeteer - which
+it knows far better than any command set omaego could invent. omaego does the
+part only it can: it picks the ego, copies its profile (a reflink on btrfs:
+instant, no space until it changes) so your own windows are never touched,
+and runs the ego's browser on the copy, headless, with Chrome's DevTools
+protocol on 127.0.0.1. Several agents can work in one ego at once, each in its
+own copy; `stop` deletes it.
 
 ```bash
-omaego browse start acme https://portal.acme.example.com    # -> acme-1
-omaego browse snapshot acme-1     # page text, and refs to act on: [e3] button "Save"
-omaego browse click acme-1 e3
-omaego browse type acme-1 e5 "printer on fire" --submit
-omaego browse shot acme-1         # a PNG
+omaego browse start acme https://portal.acme.example.com
+#   acme-1
+#   DevTools: http://127.0.0.1:9222
+#   chrome-devtools-mcp: npx -y chrome-devtools-mcp@latest --browserUrl=http://127.0.0.1:9222
+#   Playwright: chromium.connectOverCDP('http://127.0.0.1:9222')
 omaego browse stop acme-1
 ```
 
-A URL alone picks the ego your rules name. Commands are plain shell, so any
-agent can use them - no browser extension, no plugin, nothing beyond Python's
-standard library. Extensions are left out of the copy, so a password manager
-never fills anything in an agent's session; an ego that is signed out stays
-signed out until you sign in yourself.
+The first session is always on port 9222, so a chrome-devtools-mcp set up
+once with `--browserUrl=http://127.0.0.1:9222` finds it; more sessions take
+9223 and up. A URL alone picks the ego your rules name. `start` refuses when
+nothing on the machine can attach, and says how to install chrome-devtools-mcp
+or Playwright (`omaego browse tools`). Extensions are left out of the copy, so
+a password manager never fills anything in an agent's session; an ego that is
+signed out stays signed out until you sign in yourself.
 
 **From a Mac.** The browser and the profile stay on the Omarchy machine:
-`omaego browse start acme --on <machine>` starts it there over ssh and returns
-`<machine>/acme-1`, and every command given that id runs there; screenshots
-come back. The Mac needs only a checkout with `bin/omaego` on its PATH and
-Python 3.11 or newer (`OMAEGO_BROWSE_ON=<machine>` saves the `--on`).
+`omaego browse start acme --on <machine>` starts it there over ssh and
+forwards its port to the Mac through the shared connection, so the address it
+prints - `http://127.0.0.1:9222` - works on the Mac, and the agent's tools
+attach as if the browser were local. The Mac needs a checkout with `bin/omaego`
+on its PATH and Python 3.11 or newer (`OMAEGO_BROWSE_ON=<machine>` saves the
+`--on`).
 
 `omaego skill install` links the **omaego-browse** skill into
 `~/.claude/skills`, `~/.codex/skills` and `~/.agents/skills` where they exist
 (`install.sh` and `omaego setup` do it for you; `omaego skill` shows where it
-is, `omaego skill remove` takes it out). It tells an agent
-how to pick the ego, to delegate one sub-agent per ego, to ask before anything
-that sends, buys or deletes, and never to sign in itself.
+is, `omaego skill remove` takes it out). It tells an agent how to pick the
+ego, attach, delegate one sub-agent per ego, ask before anything that sends,
+buys or deletes, and never to sign in itself.
 
 Two things to know: Chrome writes new cookies to disk about every 30 seconds,
 so a copy started right after you signed in can miss that sign-in; and a few
