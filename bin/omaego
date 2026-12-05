@@ -82,6 +82,8 @@ DESKTOP_DIR = Path.home() / ".local/share/applications"
 #   class   the anonymous window class, when --class was dropped or never given
 #   app     prefix of a web-app window's class (<prefix><host><path>-<ProfileDir>)
 #   proc    process name, for "is it still running"
+#   prefs   profile preferences an ego needs set, where the browser's default
+#           gets in omaego's way (seed_prefs)
 ENGINES = {
     "google-chrome.desktop": {
         "command": "google-chrome-stable", "name": "Google Chrome",
@@ -98,7 +100,11 @@ ENGINES = {
         "short": "Brave",
         "config": Path.home() / ".config/BraveSoftware/Brave-Browser",
         "class": "brave-browser", "app": "brave-", "proc": "brave",
-        "icon": "brave-desktop"},
+        "icon": "brave-desktop",
+        # Brave answers a window close with "Close all tabs?" whenever the
+        # window has more than one, so `omaego close` and the card's close
+        # button left the window standing with a dialog in it.
+        "prefs": {"brave": {"enable_window_closing_confirm": False}}},
     "microsoft-edge.desktop": {
         "command": "microsoft-edge-stable", "name": "Microsoft Edge",
         "short": "Edge", "config": Path.home() / ".config/microsoft-edge",
@@ -348,6 +354,45 @@ def merge_accounts(*lists):
                 seen.add(account_key(a))
                 out.append(a)
     return out
+
+
+def seed_prefs(ego):
+    """Set the preferences an ego's browser needs (ENGINES[...]["prefs"]).
+
+    Only keys the profile does not have yet, so a choice made in the browser's
+    own settings is never overridden; and only while the browser is not
+    running, because it rewrites the file from memory when it exits.
+    """
+    want = ego["engine"].get("prefs")
+    if not want or ego_running(ego["data_dir"]):
+        return False
+    f = ego["data_dir"] / ego.get("profile_dir", "Default") / "Preferences"
+    try:
+        have = json.loads(f.read_text()) if f.exists() else {}
+    except (OSError, ValueError):
+        return False
+
+    def fill(dst, src):
+        changed = False
+        for k, v in src.items():
+            if isinstance(v, dict):
+                if isinstance(dst.setdefault(k, {}), dict):
+                    changed |= fill(dst[k], v)
+            elif k not in dst:
+                dst[k] = v
+                changed = True
+        return changed
+
+    if not fill(have, want):
+        return False
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name("Preferences.omaego")
+        tmp.write_text(json.dumps(have))
+        tmp.replace(f)
+    except OSError:
+        return False
+    return True
 
 
 def default_slug():
@@ -1466,6 +1511,7 @@ Categories=Network;WebBrowser;
             pass
     for slug, p in egos.items():
         ensure_native_hosts(p["data_dir"])
+        seed_prefs(p)
         is_default = slug == dflt
         own = p["engine"]
         # The default profile owns the engine's plain entry ("Google Chrome"),
