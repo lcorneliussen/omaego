@@ -1966,23 +1966,33 @@ def _tunnel_file(machine, rid):
 
 def browse_tunnel(machine, rid, rport):
     """Forward a session's port on machine to the same port here (the next
-    free one if that is taken), through the shared ssh master. The client
-    holds the forward; stop ends it and cancels it on the master."""
+    free one if that is taken), as a forward of the shared ssh master
+    (`ssh -O forward`): it lives as long as the master, and stop cancels it.
+    A client asking with -N -L is no use - some ssh versions hand the forward
+    to the master and exit at once, which looks like a failure."""
     port = rport if _port_free(rport) else _browse_port()
     spec = f"{port}:127.0.0.1:{rport}"
-    p = subprocess.Popen(["ssh", "-N", "-T", *ssh_mux(machine), "-o", "BatchMode=yes",
-                          "-o", "ExitOnForwardFailure=yes", "-L", spec, machine],
-                         start_new_session=True, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    mux = ssh_mux(machine)
+    r = subprocess.run(["ssh", *mux, "-O", "forward", "-L", spec, machine],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        # No master to ask (a machine whose ssh config shares nothing): one
+        # dedicated client that holds the forward itself.
+        p = subprocess.Popen(["ssh", "-N", "-T", *mux, "-o", "BatchMode=yes",
+                              "-o", "ExitOnForwardFailure=yes", "-L", spec, machine],
+                             start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pid = p.pid
+    else:
+        pid = None
     end = time.monotonic() + 20
-    while time.monotonic() < end:
-        if p.poll() is not None:
-            raise SystemExit(f"could not forward port {rport} from {machine}")
-        if not _port_free(port):
-            break
+    while _port_free(port):
+        if time.monotonic() > end:
+            raise SystemExit(f"could not forward port {rport} from {machine}: "
+                             f"{(r.stderr or '').strip()}")
         time.sleep(0.1)
     t = {"id": f"{machine}/{rid}", "machine": machine, "remote_id": rid,
-         "port": port, "remote_port": rport, "spec": spec, "pid": p.pid,
+         "port": port, "remote_port": rport, "spec": spec, "pid": pid,
          "url": f"http://127.0.0.1:{port}"}
     f = _tunnel_file(machine, rid)
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -1997,12 +2007,11 @@ def browse_untunnel(machine, rid):
         t = json.loads(f.read_text())
     except (OSError, ValueError):
         return
-    if _pid_alive(t.get("pid")):
+    if t.get("pid") and _pid_alive(t["pid"]):
         try:
             os.kill(int(t["pid"]), 15)
         except OSError:
             pass
-    # A forward a client asked for stays on the master after the client ends.
     subprocess.run(["ssh", *ssh_mux(machine), "-O", "cancel", "-L", t["spec"], machine],
                    capture_output=True)
     f.unlink(missing_ok=True)
@@ -2065,7 +2074,11 @@ def browse_main(args, want_json):
                 sys.stderr.write(r.stderr or r.stdout)
                 return r.returncode
             there = json.loads(r.stdout)
-            t = browse_tunnel(on, there["id"], there["port"])
+            try:
+                t = browse_tunnel(on, there["id"], there["port"])
+            except SystemExit:
+                browse_remote(on, ["stop", there["id"]])    # not left running there
+                raise
             s = {**there, "id": t["id"], "url": t["url"], "port": t["port"],
                  "machine": on}
         else:
