@@ -541,8 +541,10 @@ signed out until you sign in yourself.
 come back. The Mac needs only a checkout with `bin/omaego` on its PATH and
 Python 3.11 or newer (`OMAEGO_BROWSE_ON=<machine>` saves the `--on`).
 
-`install.sh` links the **omaego-browse** skill into `~/.claude/skills`,
-`~/.codex/skills` and `~/.agents/skills` where they exist. It tells an agent
+`omaego skill install` links the **omaego-browse** skill into
+`~/.claude/skills`, `~/.codex/skills` and `~/.agents/skills` where they exist
+(`install.sh` and `omaego setup` do it for you; `omaego skill` shows where it
+is, `omaego skill remove` takes it out). It tells an agent
 how to pick the ego, to delegate one sub-agent per ego, to ask before anything
 that sends, buys or deletes, and never to sign in itself.
 

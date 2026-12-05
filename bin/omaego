@@ -2120,6 +2120,57 @@ def _browse_forward(machine, args, prefix_ids=False):
     return r.returncode
 
 
+# Agent skills shipped with omaego, and where agents look for skills. Linked,
+# not copied, so updating omaego updates them.
+SKILLS = ["omaego-browse"]
+SKILL_DIRS = [Path.home() / ".claude/skills", Path.home() / ".codex/skills",
+              Path.home() / ".agents/skills"]
+
+
+def skills_source():
+    """Where this omaego's skills are: next to bin/ in a checkout, or where
+    the package put them."""
+    for d in (Path(os.path.realpath(__file__)).parent.parent / "skills",
+              Path("/usr/share/omaego/skills")):
+        if all((d / n / "SKILL.md").is_file() for n in SKILLS):
+            return d
+    return None
+
+
+def skills_install(remove=False):
+    """Link (or unlink) each skill into every agent skills folder that exists.
+    Returns lines saying what happened."""
+    src = skills_source()
+    if src is None and not remove:
+        return [f"no skills next to this omaego ({os.path.realpath(__file__)}): "
+                f"install from a checkout or the package"]
+    out = []
+    dirs = [d for d in SKILL_DIRS if d.is_dir()]
+    if not dirs:
+        return ["no agent skills folder: " + ", ".join(
+            str(d).replace(str(Path.home()), "~") for d in SKILL_DIRS)]
+    for d in dirs:
+        for n in SKILLS:
+            dest = d / n
+            short = str(dest).replace(str(Path.home()), "~")
+            if remove:
+                if dest.is_symlink():
+                    dest.unlink()
+                    out.append(f"removed {short}")
+                continue
+            if dest.is_symlink() and dest.resolve() == (src / n).resolve():
+                out.append(f"ok      {short}")
+                continue
+            if dest.exists() or dest.is_symlink():
+                # Someone's own skill of that name, or an old copy: kept aside.
+                aside = dest.with_name(f"{n}.bak.{int(time.time())}")
+                dest.rename(aside)
+                out.append(f"moved {short} aside to {aside.name}")
+            dest.symlink_to(src / n)
+            out.append(f"linked  {short}")
+    return out
+
+
 BROWSE_USAGE = """omaego browse - a browser an agent drives, signed in as one ego
 
   omaego browse start <ego|url> [url] [--visible]
@@ -4513,6 +4564,10 @@ opens on the workspace you are on - never by switching desktops.
   omaego browse …         a browser an agent drives, signed in as one ego, on a
                          copy of its profile; here or --on another machine
                          (omaego browse help)
+  omaego skill [install|remove]
+                         the agent skills omaego ships (omaego-browse), linked
+                         into ~/.claude/skills, ~/.codex/skills, ~/.agents/skills
+                         where those exist; without an argument, where they are
   omaego version [--check]
                          this omaego's version, and whether a newer one is out
                          (--check asks GitHub now; otherwise at most daily)
@@ -4636,6 +4691,26 @@ def main(argv):
         open_url(None, incognito=incognito)
         return 0
     cmd = argv[0]
+
+    if cmd == "skill":
+        sub = argv[1] if len(argv) > 1 else "status"
+        if sub in ("install", "remove"):
+            for line in skills_install(remove=sub == "remove"):
+                print(f"  {line}")
+            return 0
+        src = skills_source()
+        print(f"skills: {', '.join(SKILLS)}  (from {src or 'nowhere: not found'})")
+        for d in SKILL_DIRS:
+            short = str(d).replace(str(Path.home()), "~")
+            if not d.is_dir():
+                print(f"  {short:<22} no such folder")
+                continue
+            for n in SKILLS:
+                f = d / n
+                print(f"  {short:<22} {n}: " + (
+                    "linked" if f.is_symlink() and src and f.resolve() == (src / n).resolve()
+                    else "someone else's" if f.exists() else "not installed"))
+        return 0
 
     if cmd == "version":
         v = version_info(refresh="--refresh" in sys.argv[1:] or "--check" in sys.argv[1:])
@@ -5628,6 +5703,8 @@ def main(argv):
         os.environ.setdefault("OMAEGO_BIN", shutil.which("omaego") or "omaego")
         write_desktop_entries()
         print(f"  wrote desktop entries in {apps}")
+        for line in skills_install():
+            print(f"  skill:  {line}")
         subprocess.run(["update-desktop-database", str(apps)], capture_output=True)
         subprocess.run(["xdg-settings", "set", "default-web-browser",
                         "omaego.desktop"], capture_output=True)
