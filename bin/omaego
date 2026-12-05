@@ -2521,8 +2521,25 @@ MENU_PATIENCE = 15
 
 
 # Why the last probe of a machine came back empty: ("auth", url) when
-# Tailscale SSH wants a login approved in the browser, ("unreachable", "").
+# Tailscale SSH wants a login approved in the browser, else (reason, "") with
+# a reason from SSH_FAILURES, or "unreachable" when ssh said nothing we know.
 PROBE_WHY = {}
+
+# ssh's own words on stderr -> the reason the panel shows. A machine that is
+# up but refuses us otherwise reads as "not answering", which sends you
+# looking at the network when the fix is a known_hosts line or a key.
+SSH_FAILURES = [
+    ("REMOTE HOST IDENTIFICATION HAS CHANGED", "hostkey-changed"),
+    ("Host key verification failed", "hostkey"),
+    ("Permission denied", "denied"),
+    ("Connection refused", "refused"),
+]
+
+
+def ssh_failure(stderr):
+    text = "".join(stderr)
+    return next((why for needle, why in SSH_FAILURES if needle in text),
+                "unreachable")
 
 
 def _probe_run(machine, cmd, inp, limit=12):
@@ -2567,7 +2584,7 @@ def _probe_run(machine, cmd, inp, limit=12):
     for t in ts:
         t.join(1)
     if p.returncode != 0 and not out:
-        PROBE_WHY[machine] = ("unreachable", "")
+        PROBE_WHY[machine] = (ssh_failure(err), "")
         return None
     return "".join(out)
 
