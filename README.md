@@ -230,6 +230,15 @@ omarchy restart shell
 To run from a checkout instead, `./install.sh` symlinks `bin/` into
 `~/.local/bin` and does the same wiring.
 
+### Versions and updates
+
+`omaego version` says which release you run; the panel shows it under Sync.
+Once a day omaego asks GitHub for the newest release tag (`git ls-remote`, tag
+names only - nothing about your machine), and the panel says when a newer one
+is out. `OMAEGO_NO_UPDATE_CHECK=1` turns that off. A checkout updates with
+`git fetch --tags && git checkout v<version>`; the binaries are symlinks into
+it, so nothing else is needed.
+
 Idempotent, and backs up anything it replaces. It links `bin/` into
 `~/.local/bin`, migrates `~/.config/urlrouter/rules.toml` if present, installs
 the `chromium.desktop` shim, registers omaego as the default browser, and
@@ -416,6 +425,13 @@ omaego sync --export             # write this device into the repo, nothing else
 omaego apply [--prune]           # make this device's egos match egos.toml
 omaego app open acme Teams       # launch, installing a declared app first
 ```
+
+Every write of `egos.toml` stamps the omaego version that made it
+(`omaego = "0.5.0"` at the top). A device whose omaego is older than that
+still pulls and applies your egos, but writes nothing back - no export, no
+commit, no edit of the file - since it may not know fields the newer one
+added and would drop them. The panel says so, and the next sync after you
+update goes through as usual.
 
 Syncing on a timer comes later. For now it happens when you click.
 

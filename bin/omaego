@@ -20,6 +20,18 @@ import tomllib
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+# The release this file is. A release commit bumps it and is tagged v<VERSION>;
+# packaging/PKGBUILD's pkgver follows. Stamped into egos.toml by every write,
+# so a machine with an older omaego reads a synced repo but does not write it.
+VERSION = "0.5.0"
+REPO_URL = "https://github.com/lcorneliussen/omaego"
+
+
+def vtuple(v):
+    """'0.5.0' / 'v0.5.0' -> (0, 5, 0); () for anything that is not one."""
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", (v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else ()
+
 LOG = Path.home() / ".cache/omaego.log"
 ROUTES = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omaego/routes.jsonl"
 
@@ -2268,7 +2280,10 @@ def render_egos(state):
     q = lambda v: json.dumps(v, ensure_ascii=False)   # a JSON string is a TOML one
     out = ["# Every omaego ego and its web apps. Logins and cookies are not in here.",
            "# `omaego sync` writes it from this machine; after editing it by hand,",
-           "# run `omaego apply` first, or the next sync writes your edit back.", ""]
+           "# run `omaego apply` first, or the next sync writes your edit back.", "",
+           "# The omaego that wrote it. An older one reads this file but will not",
+           "# write it: update that machine first.",
+           f"omaego = {q(VERSION)}", ""]
     for slug, e in state.items():
         out += ["[[ego]]", f"slug = {q(slug)}", f"name = {q(e['name'])}"]
         if e.get("color"):
@@ -2288,6 +2303,134 @@ def render_egos(state):
     return "\n".join(out)
 
 
+def synced_version(text=None):
+    """The omaego version egos.toml was written by: the working file's, or
+    that of text (another revision of it). "" when it carries none."""
+    if text is None:
+        try:
+            text = EGOS_FILE.read_text()
+        except OSError:
+            return ""
+    m = re.search(r'^omaego\s*=\s*"([^"]*)"', text, re.M)
+    return m.group(1) if m else ""
+
+
+def newer_synced(text=None):
+    """The version egos.toml was written by, when that is newer than this
+    omaego; else None."""
+    v = synced_version(text)
+    return v if vtuple(v) > vtuple(VERSION) else None
+
+
+# --- version and updates -------------------------------------------------------
+
+LATEST_FILE = CACHE / "latest.json"
+UPDATE_EVERY = 86400
+
+
+def install_checkout():
+    """The git checkout this omaego runs from (install.sh links into one), or
+    None for a packaged install."""
+    here = Path(os.path.realpath(__file__)).parent.parent
+    return here if (here / ".git").exists() else None
+
+
+def update_hint():
+    repo = install_checkout()
+    if repo:
+        return f"git -C {repo} fetch --tags && git -C {repo} checkout v<new>"
+    return "upgrade the omaego package"
+
+
+def latest_release(refresh=False):
+    """The newest release tag on the public repo, from a cache refreshed at
+    most daily. Only tag names are fetched (git ls-remote): nothing about this
+    machine is sent. OMAEGO_NO_UPDATE_CHECK=1 turns it off."""
+    try:
+        cached = json.loads(LATEST_FILE.read_text())
+    except (OSError, ValueError):
+        cached = {}
+    if not refresh or os.environ.get("OMAEGO_NO_UPDATE_CHECK") == "1":
+        return cached.get("latest", "")
+    try:
+        r = subprocess.run(["git", "ls-remote", "--tags", "--refs", REPO_URL, "v*"],
+                           capture_output=True, text=True, timeout=20,
+                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        tags = [line.rsplit("refs/tags/", 1)[-1] for line in r.stdout.splitlines()]
+    except Exception:
+        tags = []
+    best = max((t for t in tags if vtuple(t)), key=vtuple, default="")
+    latest = best.lstrip("v") if best else cached.get("latest", "")
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        LATEST_FILE.write_text(json.dumps({"latest": latest, "checked": int(time.time())}))
+    except OSError:
+        pass
+    return latest
+
+
+def refresh_latest_later():
+    """Start a background check when the cached one is older than a day, so
+    the panel never waits on the network."""
+    if os.environ.get("OMAEGO_NO_UPDATE_CHECK") == "1":
+        return
+    try:
+        cached = json.loads(LATEST_FILE.read_text())
+    except (OSError, ValueError):
+        cached = {}
+    if time.time() - cached.get("checked", 0) < UPDATE_EVERY:
+        return
+    # Marked as checked before it runs: offline, it is tried again tomorrow
+    # rather than on every refresh of the panel.
+    cached["checked"] = int(time.time())
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        LATEST_FILE.write_text(json.dumps(cached))
+    except OSError:
+        return
+    me = os.environ.get("OMAEGO_BIN", os.path.realpath(__file__))
+    subprocess.Popen([me, "version", "--refresh"], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+
+
+def version_info(refresh=False):
+    """{version, latest, synced, update, why}: update is the newer of the
+    newest release and the version a synced egos.toml was written by."""
+    latest = latest_release(refresh)
+    synced = synced_version()
+    best = max([VERSION, latest, synced], key=lambda v: vtuple(v) or (0,))
+    update = vtuple(best) > vtuple(VERSION)
+    why = ""
+    if update:
+        why = (f"{best} is out" if best == latest else
+               f"your egos were synced by omaego {best}")
+    return {"version": VERSION, "latest": latest, "synced": synced,
+            "update": best if update else "", "why": why,
+            "hint": update_hint() if update else ""}
+
+
+class ReadOnly(SystemExit):
+    pass
+
+
+def read_only_message(v):
+    return (f"your egos were synced by omaego {v}, this is {VERSION}: "
+            f"read-only here until you update")
+
+
+def write_egos(decl_or_text):
+    """Write egos.toml - unless a newer omaego wrote it, whose fields this one
+    may not know and would drop."""
+    v = newer_synced()
+    if v:
+        notify(read_only_message(v))
+        raise ReadOnly(read_only_message(v))
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    EGOS_FILE.write_text(decl_or_text if isinstance(decl_or_text, str)
+                         else render_egos(decl_or_text))
+
+
 def export_repo(write=True):
     """Bring egos.toml and icons/ up to this machine's state. Returns the
     paths that differ (and, with write, were rewritten)."""
@@ -2302,8 +2445,7 @@ def export_repo(write=True):
     if old != text:
         changed.append("egos.toml")
         if write:
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            EGOS_FILE.write_text(text)
+            write_egos(text)
     for rel, src in icons.items():
         dest = CONFIG_DIR / rel
         if not dest.exists() or not filecmp.cmp(src, dest, shallow=False):
@@ -2330,7 +2472,7 @@ def forget_declared(slug, url):
     keep = [a for a in apps if a["url"] != url]
     if len(keep) != len(apps):
         decl[slug]["apps"] = keep
-        EGOS_FILE.write_text(render_egos(decl))
+        write_egos(decl)
         for a in apps:
             if a["url"] == url and a.get("icon"):
                 (CONFIG_DIR / a["icon"]).unlink(missing_ok=True)
@@ -2347,8 +2489,7 @@ def set_accounts(slug, add=(), remove=()):
     drop = {account_key(a) for a in remove}
     decl[slug]["accounts"] = [a for a in merge_accounts(decl[slug]["accounts"], add)
                               if account_key(a) not in drop]
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    EGOS_FILE.write_text(render_egos(decl))   # the file's order, which is yours
+    write_egos(decl)   # the file's order, which is yours
     return decl[slug]["accounts"]
 
 
@@ -2621,8 +2762,7 @@ def save_remotes(slug, remotes):
             return False
         decl[slug] = {"name": e["name"], "color": ego_color(slug), "apps": []}
     decl[slug]["remotes"] = remotes
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    EGOS_FILE.write_text(render_egos(decl))
+    write_egos(decl)
     return True
 
 
@@ -3717,6 +3857,9 @@ jar and sync account. A workspace usually belongs to one ego. A link always
 opens on the workspace you are on - never by switching desktops.
 
   omaego <url>           route a URL (this is what the desktop entry calls)
+  omaego version [--check]
+                         this omaego's version, and whether a newer one is out
+                         (--check asks GitHub now; otherwise at most daily)
   omaego                 open a browser on this desktop
   omaego list            show egos, and which Chrome-internal profiles are not
                          routable on their own
@@ -3801,7 +3944,8 @@ Rules: ~/.config/omaego/rules.toml
 
 # Read-only queries the bar widget polls several times a minute. Logging them
 # would churn the routing history out of the log's size cap within the hour.
-QUIET = {"space", "here", "list", "default", "engine", "panel", "highlight", "--help", "-h"}
+QUIET = {"space", "here", "list", "default", "engine", "panel", "highlight", "version",
+         "--help", "-h"}
 # The same, for what the panel starts by itself.
 QUIET_PAIRS = {("remote", "warm")}
 
@@ -3818,6 +3962,8 @@ def main(argv):
         print(USAGE)
         return 0
 
+    if argv[:1] in (["--version"], ["-V"]):
+        argv = ["version"] + argv[1:]
     want_json = "--json" in argv
     incognito = any(a in ("--incognito", "--private", "--private-window",
                           "--inprivate") for a in argv)
@@ -3830,6 +3976,19 @@ def main(argv):
         open_url(None, incognito=incognito)
         return 0
     cmd = argv[0]
+
+    if cmd == "version":
+        v = version_info(refresh="--refresh" in sys.argv[1:] or "--check" in sys.argv[1:])
+        if want_json:
+            print(json.dumps(v))
+            return 0
+        print(f"omaego {VERSION}")
+        if v["update"]:
+            print(f"  update: {v['update']} ({v['why']})")
+            print(f"  {v['hint'].replace('<new>', v['update'])}")
+        if newer_synced():
+            print(f"  synced egos are read-only on this machine until then")
+        return 0
 
     if cmd == "list":
         by_class = all_targets()
@@ -4530,7 +4689,7 @@ def main(argv):
             if reorder(decl[slug][field], ident, what, before) is None:
                 print(f"no {kind} {pos[2]!r} in {slug}", file=sys.stderr)
                 return 1
-        EGOS_FILE.write_text(render_egos(decl))
+        write_egos(decl)
         print("moved")
         return 0
 
@@ -4972,6 +5131,9 @@ def main(argv):
                 for c in st.get("changes", []):
                     print(f"  {c}")
             return 0
+        if "--export" in raw and newer_synced():
+            print(read_only_message(newer_synced()), file=sys.stderr)
+            return 1
         if "--export" in raw:
             # Write this machine's state into the repo, and nothing else: no
             # pull, no commit, no agent. egos.toml is generated, so a merge
@@ -5054,9 +5216,28 @@ def main(argv):
                        f"set up the ones you want here from the panel")
                 print(msg); notify("egos: " + msg)
                 return 0
-        changed = export_repo(write=True)
+        # A newer omaego wrote egos.toml (here, or on the remote): read it, but
+        # write nothing - this one may not know its fields and would drop them.
+        ro = newer_synced()
+        if not ro:
+            export_repo(write=True)
         st = sync_status(fetch=True)
         remote = st.get("remote")
+        if not ro and st.get("upstream"):
+            up = git("show", "@{u}:egos.toml")
+            ro = newer_synced(up.stdout) if up.returncode == 0 else None
+        if ro:
+            msg = read_only_message(ro)
+            if st.get("behind") and not st.get("ahead"):
+                r = git("merge", "--ff-only", "--quiet", "@{u}")
+                if r.returncode == 0:
+                    done = apply_repo(prune=True)
+                    msg = (f"pulled {st['behind']} change(s)"
+                           + (": " + ", ".join(done[:4]) if done else "")
+                           + f". {msg}")
+            print(msg); notify("egos: " + msg)
+            print(f"  to update: {update_hint().replace('<new>', ro)}")
+            return 0
         if remote and not st.get("upstream"):
             # A remote with history but no tracking branch yet: track it.
             branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "main"
@@ -5161,8 +5342,10 @@ def main(argv):
             p = (r["profile"] or "").lower()
             return p in (t["name"].lower(), t["slug"])
 
+        refresh_latest_later()
         print(json.dumps({
             "workspace": current_workspace(),
+            "version": version_info(),
             "fallback": (profiles().get(dflt or "") or {}).get("name"),
             "egos": [{"slug": t["slug"], "name": t["name"], "class": t["wm_class"],
                       "color": "#" + ego_color(t["slug"]),
