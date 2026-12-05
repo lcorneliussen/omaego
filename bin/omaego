@@ -332,8 +332,14 @@ def browser_accounts(ego):
     stops omaego from reading them, so egos.toml only has the ones you add."""
     if os.environ.get("OMAEGO_NO_ACCOUNTS") == "1":
         return []
+    # An account egos.toml gives to another ego stays that ego's: a profile
+    # signed in to it on the side (a second Google login in the cookie jar)
+    # does not make it this ego's too.
+    elsewhere = {account_key(a) for s, e in load_declared().items()
+                 if s != ego.get("slug") for a in e.get("accounts") or []}
     return [a["email"] for a in preferences(ego).get("account_info", [])
-            if isinstance(a, dict) and "@" in (a.get("email") or "")]
+            if isinstance(a, dict) and "@" in (a.get("email") or "")
+            and account_key(a["email"]) not in elsewhere]
 
 
 def account_key(address):
