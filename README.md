@@ -77,7 +77,7 @@ Everything, in one chain pinned to a reviewed commit:
 ```bash
 git clone https://github.com/lcorneliussen/omaego && \
   cd omaego && \
-  git checkout 263fd3277301b45aa6cc955219cba107e5cd9d34 && \
+  git checkout 4cc9ff7af7ec8ac1f5786cc3fe284e5741228e02 && \
   ./install.sh --with-plugin && \
   omaego setup && \
   omarchy restart shell

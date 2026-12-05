@@ -1,6 +1,6 @@
 # Maintainer: Lars Corneliussen <lcorneliussen@users.noreply.github.com>
 pkgname=omaego
-pkgver=0.5.0
+pkgver=0.6.0
 pkgrel=1
 pkgdesc="Keep work, private and customer contexts apart in one browser: per-ego Chrome profiles with workspace-aware link routing"
 arch=('any')
@@ -15,7 +15,7 @@ optdepends=(
 )
 install=omaego.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('367ee2e64e55d7750a4eb21be387f3680eab5fb932fb6e223f726fdfee8d24b0')
+sha256sums=('2b99b6602ee8d096612ad5731fe2b0af1c3f113d4b7b61291e864afc0cdcde4f')
 
 package() {
   cd "$srcdir/$pkgname-$pkgver"
