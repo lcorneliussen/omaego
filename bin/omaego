@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 # The release this file is. A release commit bumps it and is tagged v<VERSION>;
 # packaging/PKGBUILD's pkgver follows. Stamped into egos.toml by every write,
 # so a machine with an older omaego reads a synced repo but does not write it.
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 REPO_URL = "https://github.com/lcorneliussen/omaego"
 
 
