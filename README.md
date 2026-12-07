@@ -437,7 +437,8 @@ Syncing on a timer comes later. For now it happens when you click.
 
 ## Sessions and gateways on your machines
 
-A herdr session, any TUI, or an agent's web gateway runs on one machine.
+A herdr session, a herdr-core session, a Rex session, any TUI, or an agent's
+web gateway runs on one machine.
 omaego lets you pin it to an ego, so it sits on that ego's card next to its web
 apps, in the launcher as "herdr compose Work" with herdr's icon and the ego's
 badge, and syncs through your
@@ -448,17 +449,49 @@ for everything.
 omaego knows which machine it is on (its Tailscale name, or the hostname
 without Tailscale), so one entry opens the right way on every device:
 
-| | On the machine it runs on | From any other machine |
+| kind | On the machine it runs on | From any other machine |
 |---|---|---|
-| herdr session | `herdr --session <name>` | `herdr --remote <machine> --session <name>` |
-| TUI | the command, in a login shell | `ssh -t <machine>`, the command in a login shell there |
-| Gateway | `http://127.0.0.1:<port>` as a web app of the ego | that machine's Tailscale serve URL if it serves the port, else an ssh tunnel to its `127.0.0.1:<port>` |
+| `herdr` session | `herdr --session <name>` | `herdr --remote <machine> --session <name>` |
+| `hc`: a herdr-core session, in a terminal | `HC_SESSION=<name> hc` | the same, in a login shell over `ssh -t` |
+| `herdr-app`: the same core, as the herdr window | `herdr-app`, its own window | the window opens here, with a space bound to that machine |
+| `rex`: a Rex session | the client, on the local Rex server | the client, on `ssh://<machine>` |
+| `tui` | the command, in a login shell | `ssh -t <machine>`, the command in a login shell there |
+| `web`: a gateway | `http://127.0.0.1:<port>` as a web app of the ego | that machine's Tailscale serve URL if it serves the port, else an ssh tunnel to its `127.0.0.1:<port>` |
+
+The two herdr generations are both here and stay apart. `herdr` is the
+standalone TUI with sessions of its own. `hc` and `herdr-app` are two
+surfaces on **herdr-core**, which owns the terminals and keeps them running
+whether or not anything is watching: `hc` is its TUI in a terminal,
+`herdr-app` its window. Pinning the same session both ways is fine - they are
+two views of the one thing.
+
+**Rex** has no Linux client of its own yet, so omaego opens a rex remote with
+`omarex` (Omarchy's package of the same name), a native client for the same
+server. The pin is the session, not the client: when Rex ships one, name it in
+`REX_CLIENTS` - or give that one remote its client after `--` - and every
+pinned Rex session opens in it. The client runs here and reaches the machine's
+Rex server over ssh itself, so nothing is tunnelled and nothing is installed
+there but the server you already run.
 
 TUIs run under `omaego-remote`. When the connection drops, it does not leave
 a dead terminal: it says so, waits with backoff (and for the machine to answer
 again), and reattaches. A clean exit, such as detaching from herdr, closes it.
 The terminal's window class is `TUI.omaego.<ego>.<name>`, so the bar and the
 panel's outlines count it as that ego's window.
+
+The kinds that bring a window of their own - `herdr-app`, `rex` - have no
+terminal and no wrapper: they run here and talk to the machine themselves, and
+a second click raises the window they already opened. Their class is
+`omaego.<ego>.<name>`, which the bar and the outlines read the same way, but
+which the window rules written for `TUI.*` leave alone. A herdr window gets
+its own home under `~/.local/state/omaego/herdr-app/<ego>-<name>` - its
+settings, layout, mods and control socket - which is what makes each pinned
+remote one window rather than another tab in somebody else's. Unpinning leaves
+that home alone, so the window comes back as you left it; delete the directory
+if you want it gone. Pinned to a
+machine that is not this one, the window asks herdr-core to add that machine
+(`hc machine add`, once) and opens one space bound to it; the terminals run,
+and stay, in that machine's core.
 
 A gateway tunnel always uses the same local port for the same machine and
 port, so the gateway's origin, and the login it stores, stay the same. The
@@ -476,21 +509,26 @@ dropped out of **Add session or gateway**. If your `~/.ssh/config` already sets
 `ControlMaster`, omaego uses your master and adds nothing of its own.
 
 **Add session or gateway** on a card looks at your machines that are online
-and offers what they have: their herdr sessions by name, a new herdr session,
-any TUI over ssh, and an OpenClaw (18789) or Hermes (9119) gateway answering on
-its default port. An agent is offered both ways: **web** opens its gateway's
+and offers what they have: their herdr sessions by name, their herdr-core
+sessions (as a **window** and as a **TUI**), **Rex** where a Rex server runs,
+a new session of either kind, any TUI over ssh, and an OpenClaw (18789) or
+Hermes (9119) gateway answering on its default port. An agent is offered both ways: **web** opens its gateway's
 control UI as a web app of the ego, **TUI** runs `openclaw tui` or
 `hermes --tui` on its machine. Offline machines' entries stay on the card,
 faded.
 
-Each entry gets the tool's own icon (herdr's, OpenClaw's, Hermes', or your
-terminal's for any other TUI) with the ego's badge, on the card and in the
+Each entry gets the tool's own icon (herdr's, the herdr app's, your Rex
+client's, OpenClaw's, Hermes', or your terminal's for any other TUI) with the
+ego's badge, on the card and in the
 launcher. The machine is in the launcher entry's keywords, so typing it finds
 the entry too.
 
 ```bash
 omaego remote machines                         # this machine and your tailnet
 omaego remote add work herdr box compose       # a herdr session on "box"
+omaego remote add work hc box compose          # a herdr-core session, in a terminal
+omaego remote add work herdr-app box compose   # the same session, as the herdr window
+omaego remote add work rex box "T3 Code"       # a Rex session on "box"
 omaego remote add work web box 18789           # its OpenClaw gateway
 omaego remote add work tui box -- openclaw tui  # its OpenClaw, as a TUI
 omaego remote add acme tui box --name btop -- btop
@@ -505,12 +543,19 @@ In `egos.toml` a remote is one table under its ego:
 ```toml
 [[ego.remote]]
 name = "herdr compose"
-kind = "herdr"            # herdr | tui | web
+kind = "herdr"            # herdr | hc | herdr-app | rex | tui | web
 machine = "box"           # its tailnet name; `ssh = "user@host"` overrides the target
 session = "compose"
 ```
 
-Gateways also take `port`, `path` and a fixed `url`; TUIs take `command`.
+Gateways also take `port`, `path` and a fixed `url`; TUIs take `command`, and
+so does a `rex` remote whose client is not one omaego knows. A `herdr-app`
+remote takes `folder`, where its space on another machine starts.
+
+A machine running an older omaego ignores a kind it has never heard of - the
+remote is simply not on its cards - and, being older than the version in the
+file, writes nothing back, so nothing is dropped. Update it and the remote
+appears.
 
 ## Agents in your signed-in egos
 

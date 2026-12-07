@@ -11,6 +11,9 @@ optdepends=(
   'google-chrome: an engine whose egos each sync to their own account (Arch chromium has no Google sync)'
   'walker: the ego picker and prompts on Omarchy 3 (Omarchy 4 has its own menu, which is used instead)'
   'imagemagick: normalises web app icons'
+  'herdr-app: herdr-core sessions as a window, pinned per ego (kind herdr-app)'
+  'herdr-core: herdr-core sessions as a TUI, pinned per ego (kind hc)'
+  'omarex: opens a pinned Rex session until Rex has a Linux client of its own'
   'curl: resolves shortened links before routing'
 )
 install=omaego.install
@@ -22,6 +25,7 @@ package() {
   install -Dm755 bin/omaego        "$pkgdir/usr/bin/omaego"
   install -Dm755 bin/omaego-webapp "$pkgdir/usr/bin/omaego-webapp"
   install -Dm755 bin/omaego-remote "$pkgdir/usr/bin/omaego-remote"
+  install -Dm755 bin/omaego-herdr-app "$pkgdir/usr/bin/omaego-herdr-app"
   install -Dm644 examples/rules.toml "$pkgdir/usr/share/omaego/rules.toml"
   install -Dm644 skills/omaego-browse/SKILL.md "$pkgdir/usr/share/omaego/skills/omaego-browse/SKILL.md"
   install -Dm644 README.md         "$pkgdir/usr/share/doc/$pkgname/README.md"

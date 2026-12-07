@@ -1,227 +1,142 @@
-# Guide: launching separate Herdr **app windows** from omaego
+# Herdr windows and herdr-core sessions in omaego
 
-Status: proposal / implementation guide. Written against `herdr-core-bin 0.1.16`,
-`herdr-app-bin 0.1.11`, and `bin/omaego` as of this commit. The key behaviours
-below (HC_SESSION honoring, HERDR_APP_ID class) were **verified live**, not
-inferred — see [Verification](#verification-what-was-actually-tested).
+Status: **implemented**. Written against `herdr-core-bin 0.1.23`,
+`herdr-app-bin 0.1.20` and `omarex 0.1.0`; the behaviours below were verified
+live on those versions, not inferred — see
+[Verification](#verification-what-was-actually-tested). Keep that check as a
+regression test when bumping Herdr.
 
-## What this is about
+## The two generations, and three surfaces
 
-omaego already pins **herdr** remotes per ego (`omaego remote add <ego> herdr
-<machine> [session]`) and opens them as a **TUI in a terminal**, under the
-`omaego-remote` reconnect wrapper. That targets the *legacy* standalone Herdr TUI:
-the `herdr` binary (v0.9.x), model `herdr --session <name>` /
-`herdr --remote <host> --session <name>`.
+omaego pins a *remote* — one thing on one machine — to one ego. Herdr now
+answers to two different programs, so there are three kinds:
 
-There is now a **new Herdr desktop app** — a GUI window, not a terminal program.
-We want omaego to launch and pin **separate app windows**, each on a chosen
-machine and session, alongside the legacy TUI remotes. **Support both.**
+| kind | What it is | What omaego opens |
+|---|---|---|
+| `herdr` | the standalone herdr TUI (v0.9.x): one binary, client + server + TUI, its own sessions | a terminal under the `omaego-remote` reconnect wrapper, `herdr --session` here or `herdr --remote <m> --session` from elsewhere |
+| `hc` | a **herdr-core** session, in a terminal | the same wrapper, running `HC_SESSION=<s> hc` in a login shell here, or over `ssh -t` there |
+| `herdr-app` | the same core, as the desktop window | `bin/omaego-herdr-app`: a window of its own, no terminal, no wrapper |
 
-## The two generations
+`herdr-core` (`hc`) owns the terminals and keeps them alive with nothing
+watching; `hc` and `herdr-app` are two views of one session, and pinning both
+is fine. The names stay apart on a card — `herdr …`, `hc …`, `herdr app …` —
+so one ego can hold all three.
 
-| | Legacy | New |
-|---|--------|-----|
-| Binary you launch | `herdr` (one binary: client + server + TUI) | `herdr-app` (GUI window) backed by `herdr-core` / `hc` (headless, owns terminals) |
-| omaego remote kind | `herdr` (keep as-is) | **`herdr-app`** (this guide) |
-| Window surface | terminal, under `omaego-remote` reconnect wrapper | native GUI window; core keeps terminals alive itself — **no reconnect wrapper** |
-| Session select | `--session <name>` | `HC_SESSION=<name>` env (**verified honored by the app**) |
-| Remote machine | `herdr --remote <host> --session <s>` | `hc machine add <host> --session <s>` + a space bound to that machine |
-| Window class / id | `--app-id=TUI.omaego.<ego>.<remote>` to the terminal | `HERDR_APP_ID=<class>` env (**verified** sets Wayland `app_id`/`WM_CLASS`) |
-| Separate windows | one terminal per launch | one window per `HERDR_APP_HOME` dir |
-
-### On the name "hc"
-
-We considered calling the new kind `hc`. Recommendation: **call it `herdr-app`,
-not `hc`.** `hc` is the *backend/CLI* that drives the core; you don't run `hc` to
-get a window, and `hc attach` is itself a (TUI) client — so `hc` is ambiguous and
-would collide if we ever add a "new-stack TUI" mode. `herdr-app` names exactly
-what is launched and reads well in the launcher ("herdr window on <machine>").
-Legacy stays `herdr`. (If you still want `hc` as the user-typed keyword, accept it
-as an alias that maps to kind `herdr-app` in the CLI parser.)
+Why not call the window kind `hc`: `hc` is the backend you run in a terminal,
+and it is a TUI in its own right. `herdr-app` names what is launched.
 
 ## The app's axes (all three are real and independent)
 
 | Axis | Mechanism | Scope |
 |------|-----------|-------|
-| **Window / instance** | `HERDR_APP_HOME=<dir>` | one window — own `settings.json`, `keys.json`, `layouts/`, `mods/`, control socket. The only way to get a second coexisting window. Bare `herdr-app` with the same home raises the existing one (idempotent). |
-| **Session** | `HC_SESSION=<name>` | the core namespace the window's terminals live in. **Verified:** a window launched with `HC_SESSION=x` puts its terminals in `~/.local/state/herdr-core/x/`, isolated from `default`. Unset → `default`. This is the direct analogue of legacy `--session`. |
-| **Window identity** | `HERDR_APP_ID=<class>` | Wayland `app_id` / X11 `WM_CLASS` (default `herdr-app`). **Verified** it sets the class. Use it for bar/launcher/window-rule identity, like the TUI `--app-id`. |
-| **Machine** | `hc machine add` + space `--machine` | a **space** inside the window, bound to a machine; its terminals run in that machine's core and persist there. One window can hold spaces on several machines. |
+| **Window / instance** | `HERDR_APP_HOME=<dir>` | one window — its own `settings.json`, `keys.json`, `layouts/`, `mods/`, control socket. The only way to get a second window: bare `herdr-app` with the same home **raises** the one that is open. omaego gives each pinned remote a home under `~/.local/state/omaego/herdr-app/<ego>-<remote>`. |
+| **Session** | `HC_SESSION=<name>` | the core namespace the window's own terminals live in (`~/.local/state/herdr-core/<name>/`). Unset → `default`. The direct analogue of legacy `--session`, and the only way to pick one: there is no flag. |
+| **Window identity** | `HERDR_APP_ID=<class>` | Wayland `app_id` / X11 `WM_CLASS` (default `herdr-app`). omaego passes `omaego.<ego>.<remote>` — the GUI prefix, not `TUI.omaego.`, so Omarchy's window rules for terminals leave it alone. |
+| **Machine** | `hc machine add` + a space `--machine` | a **space** inside the window, bound to a machine; its terminals run, and stay, in that machine's core. One window can hold spaces on several machines. |
 
 ### Local vs remote session — read this
 
-- `HC_SESSION` selects the session of the **local** core the window attaches to
-  (and its "this machine" spaces).
-- A **remote** machine's session is fixed when it is registered:
-  `hc machine add <target> --session <name>`. The window's local `HC_SESSION`
-  does **not** reach into a remote core.
+`HC_SESSION` selects the session of the **local** core the window attaches to.
+A remote machine's session is fixed when it is registered
+(`hc machine add <target> --session <name>`); the window's local `HC_SESSION`
+does not reach into a remote core. `omaego-herdr-app` passes the remote's
+session both ways, so the two agree.
 
-So the two common omaego cases map cleanly onto the legacy ones:
+## What a click runs
 
-| Legacy | New `herdr-app` |
-|--------|-----------------|
-| `herdr --session S` (local) | `HC_SESSION=S herdr-app` (+ its own `HERDR_APP_HOME`/`HERDR_APP_ID`) |
-| `herdr --remote M --session S` | register `hc machine add M --session S` once, open the window, ensure a space `--machine M` |
-
-## The launch recipe
-
-Local machine, session `S`, pinned to ego `<ego>`:
+`omaego remote open <ego> <remote>` raises the window if its class is already
+on screen; otherwise, for `herdr-app`, it execs the helper with the three
+variables set:
 
 ```sh
-HERDR_APP_HOME="$HOME/.local/state/omaego/herdr-app/<ego>-<session>"  \
-HERDR_APP_ID="omaego.<ego>.herdr-app"                                 \
-HC_SESSION="<session>"                                                \
-herdr-app
+HERDR_APP_HOME="$HOME/.local/state/omaego/herdr-app/<ego>-<remote>"  \
+HERDR_APP_ID="omaego.<ego>.<remote>"                                 \
+HC_SESSION="<session>"                                               \
+omaego-herdr-app --label "<name>" [--machine <m> --ssh <target>] [--folder <path>]
 ```
 
-- `HERDR_APP_HOME` → stable, unique per window omaego wants to coexist (per
-  ego+session is a safe key). The app creates/populates it on first start.
-- `HERDR_APP_ID` → distinct Wayland class (mirror `REMOTE_CLASS` scheme).
-- `HC_SESSION` → the session; omit or `default` for the default one.
-- **No `omaego-remote` wrapper, no terminal.**
+Every click comes through the helper, so everything it does is idempotent:
 
-Remote machine `M` (session handled at registration): same launch, then make sure
-the window has a space on `M`:
+1. `herdr-app &` — opens, or raises the window of that home.
+2. Poll `herdr-app status` until it answers (~200 ms). `do` and `ls` are
+   refused until then.
+3. A remote machine only: register it once (`hc machine ls` → `hc machine add
+   <target> --name <m> --install --session <s>`), then `herdr-app do space.new
+   --name <label> --machine <m> [--folder …]`, and only if `herdr-app ls`
+   shows no space by that name — a second click must not add a second space.
+
+## Rex, via omarex
+
+`rex` is the fourth kind, and the first that is not herdr at all. Rex has no
+Linux client yet; `omarex` is a native client for the same server, and omaego
+opens a rex remote with the first of `REX_CLIENTS` the machine has, so the pin
+outlives the stand-in. A remote may also name its own client after `--`.
 
 ```sh
-# register once (idempotent-ish; skip if `hc machine ls` already lists M):
-hc machine add <ssh-target> --name M --session <session>
-
-# after the window answers, only if no space for M exists yet:
-HERDR_APP_HOME=... herdr-app do space.new --name "<label>" --machine M \
-    --folder "<path on M>"
+omarex --class omaego.<ego>.<remote> --title "<name> @<machine>" \
+       [--server ssh://<target>] ["<session>"]
 ```
 
-### Startup ordering (required)
+`--server ssh://<host>` makes omarex run `rex __internal dial-stdio` on that
+host over ssh, so a Rex session on a Mac opens in a window here with nothing
+tunnelled and nothing installed there but the Rex server already running.
+Without `--server` it talks to the local daemon's socket
+(`$XDG_RUNTIME_DIR/rex/server.sock`) and starts one if it can. The session is
+a positional argument — a name or an id, `"T3 Code"` — and omitting it leaves
+the client on its own session list.
 
-`herdr-app do ...` returns "the window did not answer" until the window is up:
+Rex identity is the server's, not the client's: pinning a Rex session to an
+ego sorts it onto that card and gives the window the ego's class and badge. It
+does not sign the client in as anyone, the way an ego's browser profile does.
 
-1. `env … herdr-app &` (opens/raises).
-2. Poll `HERDR_APP_HOME=… herdr-app status` until it answers (typically <0.5 s).
-3. `herdr-app ls` → if no space matches `M`/`<label>`, run `space.new`; else do
-   nothing (don't duplicate the space on every launcher click).
+## Discovery
 
-Put steps 1–3 in a small helper (sibling of `omaego-remote`, e.g.
-`omaego-herdr-app`) that `open_remote` execs, so `bin/omaego` stays clean.
+The probe (`PROBE`, run in a login shell on each machine) now also reports:
 
-## Concrete changes in `bin/omaego`
-
-Line numbers are against the current file.
-
-### 1. New remote kind — line 2267
-`REMOTE_KINDS = ("herdr", "tui", "web")` → add `"herdr-app"`.
-
-Stored record in `egos.toml` (`remotes = [...]`):
-```python
-{"kind": "herdr-app", "machine": "<m>", "session": "<name>",
- "name": "<label>", "folder": "<optional>"}
-```
-
-### 2. `remote_command` — line 2813
-Legacy-TUI argv builder, wrapped by `omaego-remote`. **herdr-app must not use it.**
-Leave it for `herdr`/`tui`; handle `herdr-app` entirely in `open_remote`.
-
-### 3. `open_remote` — line 2832
-Add a branch *before* the `("herdr","tui")` one:
-```python
-if r["kind"] == "herdr-app":
-    sess = r.get("session") or "default"
-    home = STATE / "herdr-app" / f"{slug}-{slugify(sess)}"
-    home.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ,
-           "HERDR_APP_HOME": str(home),
-           "HERDR_APP_ID": f"{REMOTE_CLASS}{slug}.herdr-app",
-           "HC_SESSION": sess}
-    me, peers = tailnet()
-    args = []
-    if r["machine"] != me:                       # remote → ensure machine + space
-        args = ["--machine", r["machine"]]
-        if r.get("ssh"): args += ["--ssh", r["ssh"]]
-    if r.get("folder"): args += ["--folder", r["folder"]]
-    helper = <path to omaego-herdr-app>          # does launch → status → space.new
-    subprocess.Popen([helper, "--label", r["name"], *args],
-                     env=env, start_new_session=True,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return 0
-```
-(For a remote, the helper also runs `hc machine add … --session <sess>` if the
-machine isn't already in `hc machine ls`.)
-
-### 4. `write_remote_entries` — line 2957
-- `what` label dict (~line 2971): add
-  `"herdr-app": f"herdr window ({r.get('session') or 'default'}) on {r['machine']}"`.
-- `Exec=` stays `omaego remote open {slug} {remote_id(r)}` — unchanged.
-- `Terminal=false` already correct.
-
-### 5. Icons — `remote_base_icon` line 2914 (key ~line 2918)
-Share the herdr-dev icon:
-```python
-key = "herdr" if r["kind"] in ("herdr", "herdr-app") or word == ["herdr"] else ...
-```
-
-### 6. CLI `remote add` — line 4349
-Add usage + branch (parallels the `herdr` branch at 4366–4369):
-```
-omaego remote add <ego> herdr-app <machine> [session] [--folder /path] [--name N]
-```
-```python
-elif kind == "herdr-app":
-    r["session"] = pos[3] if len(pos) > 3 else "default"
-    r["name"] = opts.get("name") or (f"herdr @{machine}" if r["session"] == "default"
-                                     else f"herdr {r['session']} @{machine}")
-    if opts.get("folder"): r["folder"] = opts["folder"]
-```
-
-### 7. Discovery / `PROBE` — line 2454
-The probe already lists sessions via `herdr session list` (legacy). For the new
-stack, list `hc` sessions per machine instead/also:
 ```sh
-command -v hc >/dev/null 2>&1 && ls ~/.local/state/herdr-core 2>/dev/null \
-  | while read s; do echo "herdr-app $s"; done
+has hc        # the machine has herdr-core
+hc <session>  # one line per directory in ~/.local/state/herdr-core
+has rex       # the machine runs a Rex server
 ```
-Then offer, in `pick`/`stream_offers`, one "herdr window (<session>) on <machine>"
-per discovered session — the same UX you already have for legacy sessions.
+
+`machine_offers` turns those into rows: every herdr-core session as a
+**window** (where this machine has `herdr-app`) and as a **TUI**, a
+**New herdr-core session…** prompt, and **Rex** plus **Rex session…** where a
+Rex server answers and a client is installed here.
 
 ## Verification (what was actually tested)
 
-Run on this machine, `herdr-core 0.1.16` / `herdr-app 0.1.11`:
+On herdr-core 0.1.23 / herdr-app 0.1.20 / omarex 0.1.0, 7 December 2026:
 
-1. Seeded a marker terminal in a fresh session:
-   `HC_SESSION=omaego-test hc run --bg -- bash -c 'echo MARKER; exec sleep 1e9'`.
-2. Launched `HERDR_APP_HOME=/tmp/ht HERDR_APP_ID=omaego.test.herdrapp
-   HC_SESSION=omaego-test herdr-app`.
-3. Results:
-   - The window's own new shell appeared in the **omaego-test** session
-     (`HC_SESSION=omaego-test hc ls` showed the marker `t1` **and** the window's
-     `t2`); the `default` session gained no live shell. → **the app honors
-     `HC_SESSION`.**
-   - `hyprctl clients` showed the window with `class=omaego.test.herdrapp`
-     (vs the default `herdr-app`). → **`HERDR_APP_ID` sets the Wayland class.**
-   - Note: an *unlabeled* background worker (`hc run --bg` with no space label)
-     does not appear in the window — the app hides unlabeled workers. It still
-     lives in the session. Expect only labeled/space terminals to render.
+1. `HERDR_APP_HOME=<scratch> HERDR_APP_ID=omaego.probe.herdrapp
+   HC_SESSION=omaego-probe herdr-app` → `hyprctl clients` showed
+   `class=omaego.probe.herdrapp`; `herdr-app status` answered after ~200 ms;
+   `space.new --name omaego-probe` returned ids and `ls` listed the space with
+   `"machine": null`; `HC_SESSION=omaego-probe hc ls` showed the window's
+   terminal while the `default` session kept its own, untouched. → the three
+   variables all do what the table says.
+2. `hc` under `script` on a pty drew the herdr-core picker ("+ new · a shell
+   here"), so bare `hc` is the TUI.
+3. `omaego remote add lars hc lco-ser9 default` + `remote open` → a ghostty
+   window classed `TUI.omaego.lars.hc` running
+   `omaego-remote … -- bash -lc 'HC_SESSION=default; … exec hc'`, with `hc` in
+   its process tree.
+4. `omaego remote add lars herdr-app lco-ser9 default` + `remote open` → a
+   window classed `omaego.lars.herdr-app` with its own home; opening it again
+   raised that window instead of starting a second.
+5. `omaego remote add lars rex lco-mbp-26-1 wtc-dogfood` + `remote open` →
+   `omarex --class omaego.lars.rex-wtc-dogfood --server ssh://lco-mbp-26-1
+   wtc-dogfood` drew the Mac's Rex sessions, in the session named.
 
-Keep step 2–3 as a regression check when bumping Herdr versions.
-
-## Test plan for the omaego change
-
-1. `omaego remote add work herdr-app <localmachine> myses` → egocard shows a
-   "herdr myses @…" entry; `.desktop` has `Terminal=false` + herdr icon.
-2. Click it → a window opens; `hyprctl clients` shows `class=omaego.work.herdr-app`;
-   `HC_SESSION=myses hc ls` shows the window's terminal.
-3. Click again → same window raised; no second window, no duplicate space.
-4. `omaego remote add work herdr-app <remote> rs` (machine registered with
-   `--session rs`) → window opens with a space on that machine; close + reopen →
-   terminals persist (core keeps them).
-5. `omaego remote remove work "…"` → entry + icon gone. Decide whether
-   `apply --prune` also removes the `HERDR_APP_HOME` dir (recommend: leave it,
-   it holds the window's layout/mods).
+Not run live: a `herdr-app` remote on **another** machine, because the first
+click registers that machine in this machine's herdr-core (`hc machine add
+--install`) and that is not a thing to do to someone's setup while testing.
 
 ## Open items / upstream (herdr) requests
 
-- **Launch-time machine/space flag.** `herdr-app --space <name> --machine <m>
-  --folder <p>` would remove the "launch → poll status → space.new" dance. Worth
-  requesting upstream.
-- **Per-remote-core selection documented.** `HC_SESSION` works but isn't in the
-  app's `AGENTS.md`; ask herdr to document it so we're not relying on an
-  undocumented env var.
+- **Launch-time space and machine flags.** `herdr-app --space <name> --machine
+  <m> --folder <p>` would remove the launch → poll → `space.new` dance in
+  `omaego-herdr-app`. Still worth asking for.
+- **`HC_SESSION` is undocumented.** It works for `hc` and for the app, but it
+  is in neither `--help`. Ask herdr to document it rather than leaning on an
+  env var that could change.

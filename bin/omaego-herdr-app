@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Open one Herdr app window - the desktop window over herdr-core - for an ego.
+#
+#   omaego-herdr-app --label "herdr app @box" [--machine box [--ssh user@box]]
+#                    [--folder /path]
+#
+# HERDR_APP_HOME, HERDR_APP_ID and HC_SESSION come set from `omaego remote
+# open`. The home is what makes this a window of its own - its settings,
+# layout, mods and control socket live there - so each pinned remote has one
+# window, and starting the app again with the same home raises that window
+# rather than opening another. HC_SESSION picks the herdr-core session its
+# own terminals live in; a space on another machine is bound to that machine
+# instead, and its terminals run (and stay) in that machine's core.
+#
+# Every click comes through here, so everything below has to be idempotent:
+# the window is raised, the machine is registered once, the space is made once.
+set -u
+
+LABEL="" MACHINE="" SSH_TARGET="" FOLDER=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --label)   LABEL="$2"; shift 2 ;;
+    --machine) MACHINE="$2"; shift 2 ;;
+    --ssh)     SSH_TARGET="$2"; shift 2 ;;
+    --folder)  FOLDER="$2"; shift 2 ;;
+    --)        shift; break ;;
+    *)         shift ;;
+  esac
+done
+LABEL=${LABEL:-herdr}
+
+note() {
+  command -v notify-send >/dev/null 2>&1 && notify-send -a omaego "omaego" "$1"
+  printf '%s\n' "$1" >&2
+}
+
+command -v herdr-app >/dev/null 2>&1 || {
+  note "$LABEL: install herdr-app to open a herdr window"; exit 1; }
+
+export HERDR_APP_HOME="${HERDR_APP_HOME:-$HOME/.local/state/omaego/herdr-app/$LABEL}"
+mkdir -p "$HERDR_APP_HOME" || exit 1
+
+# A home of its own means the app's first-run welcome - and omaego gives
+# every pinned remote a home, so without this you meet it again on every pin.
+# `frame.welcomed` in shared.json is where the app records having shown it
+# (verified on herdr-app 0.1.20: seeded, the window comes up with no overlay;
+# `overlay.close` does not touch this one). Only on a home that has no
+# shared.json, so nothing you have set in this window is overwritten.
+if [ ! -e "$HERDR_APP_HOME/shared.json" ]; then
+  printf '%s' '{"frame.welcomed":"finished"}' > "$HERDR_APP_HOME/shared.json"
+fi
+
+# Open it, or raise the one this home already has.
+herdr-app >/dev/null 2>&1 &
+
+# `herdr-app do` and `ls` are refused until the window answers its socket.
+for _ in $(seq 60); do
+  herdr-app status >/dev/null 2>&1 && break
+  sleep 0.25
+done
+herdr-app status >/dev/null 2>&1 || { note "$LABEL: the herdr window did not come up"; exit 1; }
+
+[ -n "$MACHINE" ] || exit 0
+
+# A space on another machine: the window is here, its terminals are there.
+# The machine has to be known to this machine's core first. Registering it is
+# all this does: a machine with no hc of its own needs one installed, and that
+# is not something a click on a launcher entry should do behind your back, so
+# it says what to run instead.
+known=$(hc machine ls --json 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+print(any(m.get("name") == sys.argv[1] for m in d.get("machines", [])))
+' "$MACHINE" 2>/dev/null)
+if [ "$known" != True ]; then
+  if ! hc machine add "${SSH_TARGET:-$MACHINE}" --name "$MACHINE" \
+        ${HC_SESSION:+--session "$HC_SESSION"} >/dev/null 2>&1; then
+    note "$LABEL: herdr-core could not add $MACHINE (it may need hc installed there) - run: hc machine add ${SSH_TARGET:-$MACHINE} --name $MACHINE --install"
+    exit 1
+  fi
+fi
+
+# One space, made once: a second click must not add another beside it.
+has=$(herdr-app ls 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+print(any(s.get("name") == sys.argv[1] for s in d.get("spaces", [])))
+' "$LABEL" 2>/dev/null)
+[ "$has" = True ] && exit 0
+
+set -- space.new --name "$LABEL" --machine "$MACHINE"
+[ -n "$FOLDER" ] && set -- "$@" --folder "$FOLDER"
+herdr-app do "$@" >/dev/null 2>&1 ||
+  note "$LABEL: the herdr window has no space on $MACHINE yet"
