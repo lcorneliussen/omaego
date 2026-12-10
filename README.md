@@ -225,6 +225,18 @@ Separate data dirs are the only arrangement where the outside world can tell
 which identity a window belongs to. The cost is no in-browser profile switcher
 between egos; the gain is that each ego syncs to its own Google account.
 
+A window is **titled** after its ego too: omaego launches browser windows with
+Chrome's `--window-name`, so one says `Chrome Acme` where it would have said
+`Inbox - Google Chrome`. Hyprland draws no titlebar, so a window's title is what
+a groupbar tab shows, and two egos grouped together were two identical strings.
+The name holds for that window's life, through navigation and new tabs, and it
+replaces the page title rather than joining it: everything that shows a title -
+the groupbar, the bar, alt-tab - says the ego instead of the page. Web apps keep
+their own title (`Slack`, not `Chrome Work`): an `--app` window ignores the flag,
+and its page title is what names it. A window the browser opens by itself, from
+Ctrl+N or a link in a web app, is titled Chrome's way - omaego never saw that
+command line.
+
 Inside its data dir, each ego's profile directory is named after the ego rather
 than left at Chrome's `Default` — because a web app's window is classed
 `chrome-<host><path>-<ProfileDir>`, and that directory is the only thing of ours

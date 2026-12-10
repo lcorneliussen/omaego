@@ -31,9 +31,11 @@ done
 # is, else ask. The fallback ego, one ego for the whole machine, is what this
 # used to do and is a poor answer on a desktop that belongs to another ego.
 HAS_URL=false
+HAS_APP=false
 for a in "${ARGS[@]}"; do
   case $a in
-    --app=*|*://*) HAS_URL=true ;;
+    --app=*) HAS_URL=true; HAS_APP=true ;;
+    *://*) HAS_URL=true ;;
     --incognito|--private|--private-window|--inprivate) ;;
     *) HAS_URL=true ;;      # --help and friends: leave them to the browser
   esac
@@ -69,6 +71,24 @@ export DBUS_SESSION_BUS_ADDRESS
 ENGINE=$("$(dirname "$(readlink -f "$0")")/omaego" engine command $SLUG 2>/dev/null)
 : "${ENGINE:=google-chrome-stable}"
 
+# Hyprland's groupbar shows each window's title, and Chrome gives every ego the
+# same "<page> - Google Chrome", so two grouped windows read alike. --window-name
+# replaces the title of the window this command line opens, for that window's
+# life, so the tab says which ego it is. An --app window ignores the flag and
+# keeps its page title ("Slack"), which is what a web app wants. The browser's
+# short name is spelled out here rather than asked of omaego: one more process
+# on every web-app launch, to repeat what the command already says.
+NAME=()
+if [ "$HAS_APP" = false ] && [ -n "$SLUG" ] && [ -r "$ROOT/$SLUG/.profile-name" ]; then
+  case $ENGINE in
+    *chromium*) BROWSER=Chromium ;;
+    *brave*)    BROWSER=Brave ;;
+    *edge*)     BROWSER=Edge ;;
+    *)          BROWSER=Chrome ;;
+  esac
+  NAME=(--window-name="$BROWSER $(cat "$ROOT/$SLUG/.profile-name")")
+fi
+
 if [ -n "$SLUG" ] && [ -d "$ROOT/$SLUG" ]; then
   PDIR=$(cat "$ROOT/$SLUG/.profile-dir" 2>/dev/null)
   PD=()
@@ -78,7 +98,7 @@ if [ -n "$SLUG" ] && [ -d "$ROOT/$SLUG" ]; then
   # opens (a link clicked inside the web app). Without it those windows come out
   # as plain google-chrome and routing cannot tell which ego they belong to.
   exec "$ENGINE" --user-data-dir="$ROOT/$SLUG" "${PD[@]}" \
-    --class="chrome-$SLUG" \
+    --class="chrome-$SLUG" "${NAME[@]}" \
     --no-first-run --no-default-browser-check "${ARGS[@]}"
 fi
 # No ego named and no fallback ego: the engine's own, unmanaged profile.

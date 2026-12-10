@@ -1493,12 +1493,30 @@ def session_env():
     return env
 
 
+def window_name(target, incognito=False):
+    """What the window's title says - and so what a groupbar tab shows.
+
+    Chrome titles every window "<page> - Google Chrome", so two egos grouped
+    together read the same thing twice and the tabs tell you nothing.
+    --window-name replaces the title of the window this command line opens -
+    including one a running instance opens for it - and it holds for that
+    window's life, through navigation and new tabs. The page title is what it
+    costs: the title bar, the bar and alt-tab say the ego instead. An --app
+    window ignores the flag and keeps its page title, which is what a web app
+    wants ("Slack", not "Chrome Work").
+    """
+    return (f"{target['engine']['short']} {target['name']}"
+            + (" (private)" if incognito else ""))
+
+
 def launch(target, url=None, new_window=False, incognito=False, as_app=False):
     cmd = [target["engine"]["command"], "--no-first-run", "--no-default-browser-check"]
     if target["managed"]:
         cmd += [f"--user-data-dir={target['data_dir']}", f"--class={target['wm_class']}"]
         if target.get("profile_dir", "Default") != "Default":
             cmd.append(f"--profile-directory={target['profile_dir']}")
+        if not as_app:
+            cmd.append(f"--window-name={window_name(target, incognito)}")
     if incognito:
         cmd.append("--incognito")
     elif as_app:
