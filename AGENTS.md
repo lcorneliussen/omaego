@@ -39,6 +39,19 @@ both:
 Web apps are named **app first, ego last** ("Outlook Work"), and the ego is
 always appended, the fallback ego included.
 
+## omaego arranges nothing on its own
+
+Features that group or place windows (the comms group, anything per-ego
+layout) follow three rules:
+
+- No fixed layouts. omaego offers units the user places, such as an ego's comms
+  apps as one tabbed group, and commands that act on them. It does not enforce
+  where they sit.
+- Stay within the ordinary ten workspaces. No per-ego workspace sets, no named
+  sub-workspaces.
+- Prefer tabs (Hyprland groups) over switching to another workspace, above all
+  on small screens.
+
 ## Nothing personal in either repo
 
 Both repos are public. No real ego, customer, tenant or host names in code,
