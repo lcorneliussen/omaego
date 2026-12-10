@@ -3660,8 +3660,23 @@ def remote_owner(cls, pinned):
 
 
 def remote_label(r):
-    """What the launcher calls it: app first, ego last, the machine with it."""
-    return f"{r['name']} @{r['machine']}"
+    """What its window is titled, and what a message about it says: the thing
+    and the machine it runs on - "api @box".
+
+    Hyprland draws no titlebar, so the title is what a groupbar shows, and on
+    a tabbed stack of terminals it is all there is to tell them apart. The
+    kind is already in the window's class and in its icon, so a name that only
+    repeats it ("herdr api", as `remote add` writes it) loses that half, and a
+    name that is nothing but the kind falls back to the session it opens.
+    """
+    name, kind = (r.get("name") or "").strip(), r["kind"]
+    if name.lower() == kind:
+        name = (r.get("session") or "").strip()
+    elif name.lower().startswith(kind + " "):
+        name = name[len(kind) + 1:].strip()
+    if name.lower() in ("", "default"):
+        name = kind
+    return f"{name} @{r['machine']}"
 
 
 def declared_remotes(slug=None):
@@ -4203,7 +4218,7 @@ def open_remote(slug, r):
     if r["kind"] in ("herdr", "hc", "tui"):
         wrapper = Path(os.environ.get("OMAEGO_BIN", sys.argv[0])).resolve().parent / "omaego-remote"
         wrapper = str(wrapper) if wrapper.exists() else (shutil.which("omaego-remote") or "omaego-remote")
-        inner = [wrapper, "--label", f"{r['name']} @{machine}"]
+        inner = [wrapper, "--label", remote_label(r)]
         if machine != me:
             inner += ["--machine", target]
         inner += ["--", *remote_command(r, me)]

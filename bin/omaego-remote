@@ -24,6 +24,21 @@ LABEL=${LABEL:-$1}
 HOST=${MACHINE#*@}
 
 title() { printf '\033]0;%s\007' "$1"; }
+
+# Setting the title once is not enough: herdr renames the window as soon as it
+# connects, from the server, so a session reached over ssh ends up named after
+# the far host and two of them look identical in a groupbar. omaego-title runs
+# the command on a pty of its own and rewrites the title sequences on the way
+# back, which works whatever terminal this is and whatever herdr does.
+HOLD=$(dirname "$(readlink -f "$0")")/omaego-title
+[ -x "$HOLD" ] || HOLD=$(command -v omaego-title 2>/dev/null) || HOLD=""
+hold() {
+  if [ -n "$HOLD" ] && [ -t 1 ]; then
+    "$HOLD" "$LABEL" -- "$@"
+  else
+    "$@"
+  fi
+}
 dim()   { printf '\033[2m%s\033[0m\n' "$*"; }
 trap 'echo; exit 130' INT
 
@@ -50,7 +65,7 @@ backoff=2
 while :; do
   title "$LABEL"
   started=$SECONDS
-  "$@"
+  hold "$@"
   rc=$?
   [ $rc -eq 0 ] && exit 0
   # A session that stayed up a while dropped; start the backoff over.

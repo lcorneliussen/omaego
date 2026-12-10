@@ -137,6 +137,13 @@ click registers that machine in this machine's herdr-core (`hc machine add
 - **Launch-time space and machine flags.** `herdr-app --space <name> --machine
   <m> --folder <p>` would remove the launch → poll → `space.new` dance in
   `omaego-herdr-app`. Still worth asking for.
+- **A client-side title API.** herdr's socket API has
+  `client.window_title.set` and `client.window_title.clear` (protocol 22, in
+  `herdr api schema --json`), which looks like the supported way to do what
+  `omaego-title` does by rewriting the stream. Neither is in `herdr api
+  --help`, and nothing documents how to address one client's socket when
+  several windows are open. Worth asking for, and for a `{session}` token in
+  `window_title` while we are there.
 - **`HC_SESSION` is undocumented.** It works for `hc` and for the app, but it
   is in neither `--help`. Ask herdr to document it rather than leaning on an
   env var that could change.

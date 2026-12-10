@@ -518,6 +518,14 @@ again), and reattaches. A clean exit, such as detaching from herdr, closes it.
 The terminal's window class is `TUI.omaego.<ego>.<name>`, so the bar and the
 panel's outlines count it as that ego's window.
 
+Its **title** is the remote and the machine — `api @box` — and it stays
+that. Hyprland draws no titlebar, so the title is what a groupbar shows, and on
+a tabbed stack of terminals it is the only thing that tells them apart. herdr
+names its windows `{hostname}: {workspace}`, resolved on the server, so every
+session reached over ssh comes out named after the far host and two of them look
+identical. `omaego-title` runs the TUI on a pty of its own and rewrites the
+title sequences coming back; nothing else in the stream is touched.
+
 The kinds that bring a window of their own - `herdr-app`, `rex` - have no
 terminal and no wrapper: they run here and talk to the machine themselves, and
 a second click raises the window they already opened. Their class is

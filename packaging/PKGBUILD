@@ -25,6 +25,7 @@ package() {
   install -Dm755 bin/omaego        "$pkgdir/usr/bin/omaego"
   install -Dm755 bin/omaego-webapp "$pkgdir/usr/bin/omaego-webapp"
   install -Dm755 bin/omaego-remote "$pkgdir/usr/bin/omaego-remote"
+  install -Dm755 bin/omaego-title  "$pkgdir/usr/bin/omaego-title"
   install -Dm755 bin/omaego-herdr-app "$pkgdir/usr/bin/omaego-herdr-app"
   install -Dm644 examples/rules.toml "$pkgdir/usr/share/omaego/rules.toml"
   install -Dm644 skills/omaego-browse/SKILL.md "$pkgdir/usr/share/omaego/skills/omaego-browse/SKILL.md"

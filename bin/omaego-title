@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Hold a terminal window's title still while a program runs under it.
+
+    omaego-title "api @box" -- herdr --remote box
+
+Hyprland draws no titlebar, so the window title is what a groupbar shows, and
+on a tabbed stack of remote terminals it is the only thing that tells them
+apart. herdr names every window "{hostname}: {workspace}", resolved on the
+server - so a session reached over ssh is named after the far host, the session
+you actually asked for is nowhere in it, and two sessions on one machine come
+out identical.
+
+The title was never the terminal's to keep: it is whatever the program inside
+last asked for with OSC 0/1/2. Terminals can lock it (Ghostty's title=, foot's
+locked-title), but each spells it differently, and the flag has to be passed at
+launch - which omarchy-launch-tui deliberately does not do, because the window's
+initialTitle is what Omarchy's touchpad-scroll and focus rules match on. So the
+lock goes here instead, between the program and the terminal: the command runs
+on a pty of its own, and every title it sets on the way out is rewritten to the
+one given here. Nothing else in the stream is touched - OSC 52 clipboard, OSC 8
+hyperlinks and everything else pass through byte for byte.
+
+Without a terminal on both sides there is nothing to protect, and the command
+is exec'd directly rather than wrapped in a pty it has no use for.
+"""
+
+import array
+import errno
+import fcntl
+import os
+import pty
+import re
+import select
+import signal
+import sys
+import termios
+import tty
+
+# OSC <n> ; text BEL | ESC \  - 0 sets icon name and title, 1 the icon name,
+# 2 the title. Anything else (52 clipboard, 7 cwd, 8 hyperlink, 133 prompt
+# marks) is none of our business.
+TITLE_OSC = (b"0", b"1", b"2")
+OSC_START = re.compile(rb"\x1b\](\d{0,5})(;?)")
+# A sequence split across two reads is held back until the rest arrives; a
+# title cannot plausibly be longer than this, and holding bytes back for ever
+# because something looked like the start of one would freeze the screen.
+CARRY_MAX = 4096
+
+
+def usage():
+    sys.stderr.write("usage: omaego-title <title> -- <command> [args...]\n")
+    return 2
+
+
+class TitleFilter:
+    """Rewrite the title sequences in a byte stream, pass the rest through."""
+
+    def __init__(self, title):
+        self.replacement = b"\x1b]0;" + title.encode("utf-8", "replace") + b"\x07"
+        self.carry = b""
+
+    def __call__(self, chunk):
+        buf, out, i = self.carry + chunk, [], 0
+        self.carry = b""
+        while True:
+            j = buf.find(b"\x1b]", i)
+            if j < 0:
+                out.append(buf[i:])
+                break
+            out.append(buf[i:j])
+            m = OSC_START.match(buf, j)
+            if m and not m.group(2):
+                # Digits so far, no ';' yet: whether this is a title is still
+                # unknown, so wait for more unless it cannot be one.
+                if m.end() == len(buf) and len(buf) - j < CARRY_MAX:
+                    self.carry = buf[j:]
+                    break
+                out.append(buf[j:j + 2])
+                i = j + 2
+                continue
+            if m is None or m.group(1) not in TITLE_OSC:
+                out.append(buf[j:j + 2])     # some other OSC: not ours to read
+                i = j + 2
+                continue
+            end = self._terminator(buf, m.end())
+            if end < 0:
+                if len(buf) - j < CARRY_MAX:
+                    self.carry = buf[j:]
+                    break
+                out.append(buf[j:j + 2])     # nothing closed it: leave it alone
+                i = j + 2
+                continue
+            out.append(self.replacement)
+            i = end
+        return b"".join(out)
+
+    @staticmethod
+    def _terminator(buf, start):
+        """Index just past the BEL or ST that ends this OSC, or -1."""
+        bel = buf.find(b"\x07", start)
+        st = buf.find(b"\x1b\\", start)
+        if bel >= 0 and (st < 0 or bel < st):
+            return bel + 1
+        return st + 2 if st >= 0 else -1
+
+    def flush(self):
+        held, self.carry = self.carry, b""
+        return held
+
+
+def copy_winsize(src_fd, dst_fd):
+    try:
+        size = array.array("h", [0, 0, 0, 0])
+        fcntl.ioctl(src_fd, termios.TIOCGWINSZ, size, True)
+        fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, size)
+    except OSError:
+        pass
+
+
+def run(title, cmd):
+    pid, master = pty.fork()
+    if pid == 0:                      # the child: its stdio IS the pty
+        try:
+            os.execvp(cmd[0], cmd)
+        except OSError as e:
+            sys.stderr.write(f"omaego-title: {cmd[0]}: {e.strerror}\n")
+            os._exit(127)
+
+    copy_winsize(pty.STDIN_FILENO, master)
+    signal.signal(signal.SIGWINCH,
+                  lambda *_: copy_winsize(pty.STDIN_FILENO, master))
+    # The program inside is a full-screen TUI: it wants every keystroke, and
+    # the pty it is on does the line editing and signals now, not us.
+    saved = termios.tcgetattr(pty.STDIN_FILENO)
+    tty.setraw(pty.STDIN_FILENO)
+    out, rewrite = sys.stdout.buffer, TitleFilter(title)
+    out.write(rewrite.replacement)
+    out.flush()
+    watch = [pty.STDIN_FILENO, master]
+    try:
+        while master in watch:
+            try:
+                ready, _, _ = select.select(watch, [], [])
+            except InterruptedError:
+                continue                     # a resize woke us, nothing more
+            except OSError as e:
+                if e.errno != errno.EINTR:
+                    raise
+                continue
+            if master in ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    data = b""               # EIO: the child let go of the pty
+                if data:
+                    out.write(rewrite(data))
+                    out.flush()
+                else:
+                    watch.remove(master)
+            if pty.STDIN_FILENO in ready and pty.STDIN_FILENO in watch:
+                try:
+                    keys = os.read(pty.STDIN_FILENO, 65536)
+                except OSError:
+                    keys = b""
+                if keys:
+                    try:
+                        os.write(master, keys)
+                    except OSError:
+                        watch.remove(master)
+                else:
+                    # Our own input ended - not the child's doing, so let it
+                    # run on; watching a closed stdin would spin the loop.
+                    watch.remove(pty.STDIN_FILENO)
+    finally:
+        termios.tcsetattr(pty.STDIN_FILENO, termios.TCSADRAIN, saved)
+        held = rewrite.flush()
+        if held:
+            out.write(held)
+            out.flush()
+        try:
+            os.close(master)
+        except OSError:
+            pass
+    _, status = os.waitpid(pid, 0)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return os.WEXITSTATUS(status)
+
+
+def main(argv):
+    if not argv:
+        return usage()
+    title, rest = argv[0], argv[1:]
+    if rest[:1] == ["--"]:
+        rest = rest[1:]
+    if not rest:
+        return usage()
+    if not (os.isatty(pty.STDIN_FILENO) and os.isatty(pty.STDOUT_FILENO)):
+        os.execvp(rest[0], rest)        # no terminal to hold still
+    return run(title, rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
