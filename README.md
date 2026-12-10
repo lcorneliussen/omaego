@@ -124,7 +124,7 @@ they were clicked from.
 | **the panel** | the popout from the mark, listing every ego card and the rules |
 | **pill** | the tint behind an ego's name in the bar when it owns the focused window |
 | **badge** | the ego-coloured disc stamped bottom right on a web app's icon |
-| **fallback ego** | the one that owns plain "Google Chrome" and web apps launched without an ego. Not an "active" ego — there is no such thing |
+| **fallback ego** | the one that owns the launcher's plain browser entry ("Chrome") and web apps launched without an ego. Not an "active" ego — there is no such thing |
 | **home desktop** | a workspace you have given to an ego (`omaego home acme here`, or the ego card). It says *whose space this is*, and is never somewhere links are sent: nothing omaego does switches workspace |
 
 ## Setting up an ego

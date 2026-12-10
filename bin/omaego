@@ -2551,7 +2551,7 @@ Categories=Network;WebBrowser;
         seed_prefs(p)
         is_default = slug == dflt
         own = p["engine"]
-        # The default profile owns the engine's plain entry ("Google Chrome"),
+        # The default profile owns the engine's plain entry ("Chrome"),
         # and its own per-profile entry is hidden so the launcher does not show
         # both.
         (DESKTOP_DIR / f"chrome-{slug}.desktop").write_text(f"""[Desktop Entry]
@@ -2567,7 +2567,7 @@ Categories=Network;WebBrowser;
         if is_default and not plain:
             (DESKTOP_DIR / own["id"]).write_text(f"""[Desktop Entry]
 Type=Application
-Name={own['name']}
+Name={own['short']}
 Comment=Personal profile ({p['name']})
 Exec={webapp} %U
 Icon={own['icon']}
