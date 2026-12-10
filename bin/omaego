@@ -1358,8 +1358,11 @@ def add_rule(pattern, ego_name):
 
 def ask_account(label, patterns, by_class, here):
     """Ask whose account this is, and whether to remember it. Returns a target."""
+    # Wide enough for the longest ego name and the "not on this desktop" mark:
+    # the menu cuts a row rather than wrapping it, and a cut row reads as a
+    # broken menu.
     chosen = pick(ego_options(by_class, first={cls for _, cls, _ in here}),
-                  f"{label} is one account — open it in…")
+                  f"{label} is one account — open it in…", width=560)
     target = resolve_choice(chosen) if chosen is not None else None
     if target is None:
         return None
@@ -1814,7 +1817,7 @@ def open_url(url=None, incognito=False):
         why = why or "only choice"
     if target is None:
         chosen = pick(ego_options(by_class),
-                      "No ego on this desktop — open link in…")
+                      "No ego on this desktop — open link in…", width=560)
         if chosen is None:
             return
         target = resolve_choice(chosen)
