@@ -26,8 +26,9 @@ for [Omarchy](https://omarchy.org) and Hyprland.
 - **You can see who owns what.** The bar shows which ego owns the workspace you
   are on. Open the panel, and every window is outlined in its ego's colour.
 - **The same egos on every machine.** Keep your rules, egos and web apps in a
-  private git repo. One click syncs them, and the default agent writes the
-  commits and resolves conflicts. See [Your egos in a private
+  private git repo. One click commits, pulls, pushes and applies - with a
+  commit message read off the diff, not written by anyone. Only a conflict two
+  machines made goes to the default agent. See [Your egos in a private
   repo](#your-egos-in-a-private-repo).
 - **Agent sessions on any machine.** Pin a herdr session, any TUI or an agent
   gateway (OpenClaw, Hermes) on any machine on your tailnet to an ego. It opens
@@ -401,15 +402,25 @@ pull").
 Clicking it, or running `omaego sync`, does this:
 
 1. It writes this device's egos and apps into `egos.toml` and `icons/`.
-2. It fetches. If the remote is just ahead, it fast-forwards and applies.
-3. Anything that needs a commit message or a merge goes to the **default
-   omarchy agent**, in a terminal. The agent commits with a message that says
-   what changed, rebases, resolves conflicts (and asks you when both sides
-   changed the same thing), pushes, and runs `omaego apply --prune`.
-4. Last it runs `omaego sync --export` again and commits whatever that
-   rewrites. `egos.toml` is generated, so a resolution that disagrees with
-   what omaego writes has to give way - otherwise that one line comes back as
-   a change on every device, after every sync, for ever.
+2. It commits what changed, with a message read off the diff itself - "Acme:
+   add Teams; route https://github.com/acme/* -> Acme", and the whole list in
+   the body. The same change always writes the same message.
+3. It rebases onto the remote, pushes, and runs `omaego apply --prune` so this
+   device matches what came back.
+4. Last it exports again and commits whatever that rewrites. `egos.toml` is
+   generated, so a merge that disagrees with what omaego writes has to give
+   way - otherwise that one line comes back as a change on every device, after
+   every sync, for ever. Then it checks: a sync that does not end `clean` says
+   which file is still pending instead of claiming success.
+
+None of that needs judgement, so none of it asks anyone. **One thing does**:
+two devices that changed the same thing differently. git stops the rebase
+there, and that - only that - goes to the **default omarchy agent**, in a
+terminal, with the rebase left where it stopped. It resolves, asks you when
+both sides are real, continues the rebase and runs `omaego sync` again for the
+deterministic rest. Until it is resolved, every sync hands the same conflict
+back and writes nothing over it. With no agent configured, the conflict is
+yours to resolve in `~/.config/omaego`, and `omaego sync` finishes it.
 
 The order in `egos.toml` is the order on the panel, on every device: the
 cards, and each card's apps and remotes. Drag a card by its name, or an app or

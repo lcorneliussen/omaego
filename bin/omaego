@@ -2733,8 +2733,9 @@ def set_app_icon(slug, app, src):
 #
 # Nothing is written there behind your back. `omaego sync --status` compares
 # the repo with this machine read-only, for the panel's sync icon; `omaego
-# sync` writes this machine's state, pulls, and hands anything that needs a
-# commit message or a merge to the default agent.
+# sync` writes this machine's state, commits it with a message read off the
+# diff, rebases, pushes and applies the result - all of it deterministic. Only
+# a conflict two machines made goes to the default agent.
 
 CONFIG_DIR = Path.home() / ".config/omaego"
 EGOS_FILE = CONFIG_DIR / "egos.toml"
@@ -3003,8 +3004,15 @@ def write_egos(decl_or_text):
 
 def export_repo(write=True):
     """Bring egos.toml and icons/ up to this machine's state. Returns the
-    paths that differ (and, with write, were rewritten)."""
+    paths that differ (and, with write, were rewritten).
+
+    An egos.toml that does not parse is left alone: a typo in a hand-edit, or
+    conflict markers left in the file, would otherwise be answered by writing
+    it out again from this machine - taking every ego this machine has not set
+    up with it. load_declared() has already said what is wrong with it."""
     import filecmp
+    if EGOS_FILE.exists() and _toml(EGOS_FILE.read_text()) is None:
+        return []
     state, icons = repo_state()
     text = render_egos(state)
     changed = []
@@ -4173,6 +4181,297 @@ def sync_status(fetch=False):
     return {"state": state, "local": len(pending), "ahead": ahead, "behind": behind,
             "remote": remote, "upstream": upstream.stdout.strip() or None,
             "changes": sorted(pending)}
+
+
+
+
+# --- syncing, by hand and by itself -----------------------------------------
+# A sync is deterministic: omaego commits what this machine changed, with a
+# message read off the diff, rebases onto the remote, pushes, applies the
+# result back and checks that the repo and the machine now agree. Nothing in
+# that needs judgement, so nothing in it asks an agent.
+#
+# One thing does need judgement, and only one: two machines that changed the
+# same thing differently. git says so by stopping the rebase, and that - and
+# only that - is handed to the agent, which resolves the conflict, continues
+# the rebase and runs `omaego sync` again for the deterministic rest.
+
+
+def _toml(text):
+    try:
+        return tomllib.loads(text or "")
+    except Exception:
+        return None
+
+
+def egos_diff(old_text, new_text):
+    """What changed between two egos.toml, in words, for a commit message."""
+    def parse(text):
+        data = _toml(text)
+        if data is None:
+            return None
+        out = {}
+        for e in data.get("ego", []):
+            if not e.get("slug"):
+                continue
+            out[e["slug"]] = {
+                "name": e.get("name") or e["slug"],
+                "color": (e.get("color") or "").lstrip("#"),
+                "accounts": [a for a in e.get("accounts", []) if isinstance(a, str)],
+                "apps": {a["url"]: a.get("name") or a["url"]
+                         for a in e.get("app", []) if a.get("url")},
+                "remotes": {remote_id(r): r for r in e.get("remote", [])
+                            if r.get("name") and r.get("machine")},
+            }
+        return out
+
+    was, now = parse(old_text), parse(new_text)
+    if was is None or now is None:
+        return []
+    lines = []
+    for slug, b in now.items():
+        a = was.get(slug)
+        if a is None:
+            lines.append(f"{b['name']}: new ego"
+                         + (f", {len(b['apps'])} app(s)" if b["apps"] else ""))
+            continue
+        who = b["name"]
+        if a["name"] != b["name"]:
+            lines.append(f"{a['name']}: renamed to {b['name']}")
+        add = sorted(b["apps"][u] for u in b["apps"] if u not in a["apps"])
+        gone = sorted(a["apps"][u] for u in a["apps"] if u not in b["apps"])
+        if add:
+            lines.append(f"{who}: add " + ", ".join(add))
+        if gone:
+            lines.append(f"{who}: remove " + ", ".join(gone))
+        for u in b["apps"]:
+            if u in a["apps"] and a["apps"][u] != b["apps"][u]:
+                lines.append(f"{who}: {a['apps'][u]} is now {b['apps'][u]}")
+        pin = sorted(remote_what(b["remotes"][k], short=True) + " on "
+                     + b["remotes"][k]["machine"]
+                     for k in b["remotes"] if k not in a["remotes"])
+        unpin = sorted(remote_what(a["remotes"][k], short=True) + " on "
+                       + a["remotes"][k]["machine"]
+                       for k in a["remotes"] if k not in b["remotes"])
+        if pin:
+            lines.append(f"{who}: pin " + ", ".join(pin))
+        if unpin:
+            lines.append(f"{who}: unpin " + ", ".join(unpin))
+        # Addresses stay out of the message; they are in the file either way.
+        seen = len([x for x in b["accounts"] if x not in a["accounts"]])
+        if seen:
+            lines.append(f"{who}: {seen} account{'s' if seen != 1 else ''} more")
+        if b["color"] and a["color"] != b["color"]:
+            lines.append(f"{who}: colour #{b['color']}")
+    for slug, a in was.items():
+        if slug not in now:
+            lines.append(f"{a['name']}: ego no longer declared")
+    return lines
+
+
+def rules_diff(old_text, new_text):
+    """The same for rules.toml: which URLs now open where."""
+    def parse(text):
+        data = _toml(text)
+        if data is None:
+            return None
+        return {(r.get("url") or r.get("match") or ""): (r.get("profile") or "")
+                for r in data.get("rule", []) if r.get("url") or r.get("match")}
+
+    was, now = parse(old_text), parse(new_text)
+    if was is None or now is None:
+        return []
+    lines = []
+    add = sorted(f"{p} -> {now[p] or 'no ego'}" for p in now if p not in was)
+    gone = sorted(p for p in was if p not in now)
+    moved = sorted(f"{p} -> {now[p] or 'no ego'}" for p in now
+                   if p in was and was[p] != now[p])
+    if add:
+        lines.append("route " + ", ".join(add))
+    if moved:
+        lines.append("reroute " + ", ".join(moved))
+    if gone:
+        lines.append("drop rule " + ", ".join(gone))
+    return lines
+
+
+def sync_message():
+    """A commit message for what is staged, read off the diff itself.
+
+    The whole point of writing it here rather than asking an agent for one:
+    the same change always produces the same message, and a sync that nobody
+    watched still says what it did."""
+    def before(path):
+        r = git("show", f"HEAD:{path}")
+        return r.stdout if r.returncode == 0 else ""
+
+    def nowtext(path):
+        try:
+            return (CONFIG_DIR / path).read_text()
+        except OSError:
+            return ""
+
+    lines = egos_diff(before("egos.toml"), nowtext("egos.toml"))
+    lines += rules_diff(before("rules.toml"), nowtext("rules.toml"))
+    if not lines:
+        # Icons on their own, or a file this omaego has no words for.
+        files = [l.split("\t", 1)[-1] for l in
+                 git("diff", "--cached", "--name-status").stdout.splitlines()
+                 if l.strip()]
+        icons = [f for f in files if f.startswith("icons/")]
+        rest = [f for f in files if not f.startswith("icons/")]
+        if icons and not rest:
+            lines = [f"{len(icons)} app icon(s) updated"]
+        elif files:
+            lines = [", ".join(sorted(files)[:4])
+                     + (" and more" if len(files) > 4 else "")]
+        else:
+            lines = ["egos and rules updated"]
+    subject, said = lines[0], 1
+    for extra in lines[1:]:
+        if len(subject) + len(extra) + 2 > 72:
+            break
+        subject += "; " + extra
+        said += 1
+    if said < len(lines):
+        subject += f" (+{len(lines) - said} more)"
+    body = "\n".join(f"- {l}" for l in lines) if len(lines) > 1 else ""
+    host = os.uname().nodename
+    body = (body + "\n\n" if body else "") + f"From {host}."
+    return subject, body
+
+
+def rebase_in_progress():
+    gd = git("rev-parse", "--git-path", "rebase-merge").stdout.strip()
+    ad = git("rev-parse", "--git-path", "rebase-apply").stdout.strip()
+    return any((CONFIG_DIR / d).exists() for d in (gd, ad) if d)
+
+
+def conflicted_files():
+    return sorted({l.split("\t", 1)[-1] for l in
+                   git("diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+                   if l.strip()})
+
+
+def sync_conflict_prompt(files):
+    return (
+        f"A sync of my omaego configuration repo, {CONFIG_DIR} (your working "
+        f"directory), stopped on a conflict. omaego committed this machine's "
+        f"changes and started a rebase onto the remote; git could not decide "
+        f"between two edits, and the rebase is open where it stopped.\n\n"
+        f"Conflicted: {', '.join(files) or 'see `git status`'}\n\n"
+        f"The repo holds rules.toml (which URLs open in which browser ego), "
+        f"account-hosts, egos.toml (my egos, their colours, web apps and pinned "
+        f"remotes) and icons/ (each web app's unbadged icon).\n\n"
+        f"1. Resolve each conflict keeping the intent of both sides: what either "
+        f"side added stays; what one side removed and the other left alone goes; "
+        f"when both changed the same thing differently, ask me. egos.toml and "
+        f"rules.toml must stay valid TOML - check each with: python3 -c "
+        f"'import tomllib,sys; tomllib.load(open(sys.argv[1],\"rb\"))' FILE\n"
+        f"2. `git add` what you resolved and `git rebase --continue` until the "
+        f"rebase is done (`git rebase --abort` undoes the whole thing if you "
+        f"need to start over - this machine's commits survive either way).\n"
+        f"3. Then run `omaego sync`. It pushes, applies the result to this "
+        f"machine and normalises egos.toml on its own - do not do those by "
+        f"hand, and never put a value back that it rewrites: egos.toml is "
+        f"generated, and a merge that kept both spellings of one account is "
+        f"exactly what it is undoing.\n"
+        f"4. `omaego sync --status` must then print \"clean\". If it does not, "
+        f"say which file is still pending and why - a machine that keeps "
+        f"reporting a change is the bug this step exists to catch.\n\n"
+        f"Work only inside {CONFIG_DIR}. Nothing from "
+        f"~/.local/share/chrome-profiles (logins, cookies) belongs in this repo.")
+
+
+def sync_hand_over(files):
+    """The one case that is not deterministic: two edits git cannot merge."""
+    if not run_agent(sync_conflict_prompt(files), cwd=CONFIG_DIR):
+        print("conflict in " + ", ".join(files) + "; no agent to resolve it.\n"
+              "Resolve it yourself in " + str(CONFIG_DIR)
+              + ", then run omaego sync again.", file=sys.stderr)
+        notify("egos: a conflict needs resolving — see " + str(CONFIG_DIR))
+        return 1
+    SYNC_MARK.touch()
+    print("conflict in " + ", ".join(files) + " — handed to the agent")
+    notify("egos: the agent is resolving a conflict")
+    return 0
+
+
+def sync_deterministic(st, remote):
+    """Commit, rebase, push, apply, verify. Returns an exit code.
+
+    Every step is git's or omaego's own; the agent is reached only from the
+    rebase, and only when git stops on a conflict."""
+    branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "main"
+    did = []
+
+    # 1. This machine's changes, as one commit, named from the diff.
+    git("add", "-A")
+    if git("diff", "--cached", "--quiet").returncode != 0:
+        subject, body = sync_message()
+        r = git("commit", "--quiet", "-m", subject, "-m", body)
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout).strip()
+            print(f"could not commit: {err}", file=sys.stderr)
+            notify("egos: could not commit — " + err.splitlines()[0][:60]
+                   if err else "egos: could not commit")
+            return 1
+        did.append(subject)
+
+    # 2. The remote's changes, under this machine's.
+    if st.get("upstream") and st.get("behind"):
+        r = git("rebase", "@{u}", timeout=120)
+        if r.returncode != 0:
+            if conflicted_files() or rebase_in_progress():
+                return sync_hand_over(conflicted_files())
+            err = ((r.stderr or r.stdout).strip().splitlines() or [""])[0]
+            print(f"could not rebase: {err}", file=sys.stderr)
+            notify(f"egos: could not pull — {err[:60]}")
+            return 1
+        did.append(f"pulled {st['behind']} change(s)")
+
+    # 3. The merged repo, back onto this machine - and egos.toml rewritten
+    #    from it. egos.toml is generated, so a resolution that kept both
+    #    spellings of one account is normalised here, once, instead of every
+    #    machine reporting that same change for ever.
+    applied = apply_repo(prune=True)
+    if export_repo(write=True):
+        git("add", "-A")
+        if git("diff", "--cached", "--quiet").returncode != 0:
+            git("commit", "--quiet", "-m", "Normalise egos.toml after the merge")
+            did.append("normalised egos.toml")
+
+    # 4. Push, re-pulling once if the remote moved while we worked.
+    if remote:
+        p = git("push", "-u", remote, branch, timeout=120)
+        if p.returncode != 0:
+            git("fetch", "--quiet", remote, timeout=60)
+            r = git("rebase", "@{u}", timeout=120)
+            if r.returncode != 0:
+                if conflicted_files() or rebase_in_progress():
+                    return sync_hand_over(conflicted_files())
+            p = git("push", "-u", remote, branch, timeout=120)
+        if p.returncode != 0:
+            err = ((p.stderr or p.stdout).strip().splitlines() or [""])[-1]
+            print(f"could not push: {err}", file=sys.stderr)
+            notify(f"egos: could not push — {err[:60]}")
+            return 1
+        did.append("pushed")
+
+    # 5. It is only a sync if the machine and the repo now agree.
+    after = sync_status()
+    msg = "; ".join(did) if did else "nothing to sync"
+    if applied:
+        msg += ": " + ", ".join(applied[:4]) + (" …" if len(applied) > 4 else "")
+    if after["state"] != "clean":
+        msg += f" — but {after['state']}, still pending: " \
+               + ", ".join(after.get("changes", [])[:4])
+        print(msg, file=sys.stderr)
+        notify("egos: " + msg)
+        return 1
+    print(msg); notify("egos: " + msg)
+    return 0
+
 
 
 FETCH_EVERY = 300   # seconds between background fetches
@@ -5997,20 +6296,23 @@ def main(argv):
             notify("egos: already syncing")
             print("a sync is already running", file=sys.stderr)
             return 0
-        # An agent's terminal stays open after its work is done - the agent
-        # sits at its prompt - so a process in the repo is not proof there is
-        # work left. Checked against the repo first, or the hour after a sync
-        # that finished in a minute answers every click with "still syncing".
+        # A conflict handed to an agent may still be open: its terminal stays
+        # up after the work is done - the agent sits at its prompt - so a
+        # process in the repo is not proof there is work left. Checked against
+        # the repo first, or the hour after a sync that finished in a minute
+        # answers every click with "still syncing".
         busy = sync_agent_pids() if sync_status()["state"] != "clean" else []
         if busy:
-            # Bring the agent's window up instead: that is where the sync is.
+            # Bring the agent's window up instead: that is where it stopped.
             address = window_of(busy)
             if address:
                 focus(address, confirm=False)
-                notify("egos: the agent is still syncing — here it is")
+                notify("egos: the agent is still at the conflict — here it is")
             else:
-                notify("egos: the agent is still syncing — finish or close it first")
-            print("an agent is still syncing in its terminal", file=sys.stderr)
+                notify("egos: the agent is still at the conflict — finish or "
+                       "close it first")
+            print("an agent is still resolving a conflict in its terminal",
+                  file=sys.stderr)
             return 0
         # The local half first, as `sync` always did: desktop entries and the
         # native messaging links. It is what a package upgrade asks for.
@@ -6047,6 +6349,11 @@ def main(argv):
                        f"set up the ones you want here from the panel")
                 print(msg); notify("egos: " + msg)
                 return 0
+        # A conflict an earlier sync left open: hand it back where it was
+        # left, before anything here writes over it. egos.toml is generated
+        # from a file that, with conflict markers in it, no longer parses.
+        if rebase_in_progress() or conflicted_files():
+            return sync_hand_over(conflicted_files())
         # A newer omaego wrote egos.toml (here, or on the remote): read it, but
         # write nothing - this one may not know its fields and would drop them.
         ro = newer_synced()
@@ -6085,45 +6392,12 @@ def main(argv):
                 msg = f"pulled {st['behind']} change(s)" + (": " + ", ".join(done[:4]) if done else "")
                 print(msg); notify("egos: " + msg)
                 return 0
-        # Anything to commit, push or merge goes to the agent: it writes the
-        # commit message from the diff, and resolves conflicts with judgement.
-        where = f"{remote} ({st.get('upstream') or 'no upstream yet'})" if remote else "no remote"
-        prompt = (
-            f"Sync my omaego configuration repo, {CONFIG_DIR} (your working "
-            f"directory), with its remote: {where}.\n\n"
-            f"It holds rules.toml (which URLs open in which browser ego), "
-            f"account-hosts, egos.toml (my egos, their colours and web apps) and "
-            f"icons/ (each web app's unbadged icon). omaego has just written this "
-            f"machine's state into it. Now: {st['local']} changed file(s), "
-            f"{st['ahead']} commit(s) not pushed, {st['behind']} commit(s) on the "
-            f"remote not pulled.\n\n"
-            f"1. Look at `git status` and `git diff`, and commit the local changes "
-            f"with short messages in my terms, e.g. \"Acme: add Outlook, route "
-            f"acme.atlassian.net\". Split unrelated changes into separate commits.\n"
-            f"2. Pull with rebase. Resolve conflicts keeping the intent of both "
-            f"sides: what either side added stays; what one side removed and the "
-            f"other left alone goes; when both changed the same thing differently, "
-            f"ask me. egos.toml and rules.toml must stay valid TOML - check each "
-            f"with: python3 -c 'import tomllib,sys; tomllib.load(open(sys.argv[1],\"rb\"))' FILE\n"
-            f"3. Push (with -u if the branch has no upstream yet).\n"
-            f"4. Run `omaego apply --prune` so this machine matches the repo, "
-            f"then `omaego sync --export`. egos.toml is generated, so that "
-            f"rewrites it from this machine: anything it changes is omaego "
-            f"normalising what the merge left - the two spellings of one "
-            f"account being the usual one - so commit and push that too, and "
-            f"never put the old value back.\n"
-            f"5. `omaego sync --status` must then print \"clean\". If it does "
-            f"not, say which file is still pending and why - a machine that "
-            f"keeps reporting a change is the bug this step exists to catch.\n\n"
-            f"Work only inside {CONFIG_DIR}. Nothing from "
-            f"~/.local/share/chrome-profiles (logins, cookies) belongs in this repo.")
-        if not run_agent(prompt, cwd=CONFIG_DIR):
-            return 1
-        SYNC_MARK.touch()
-        print(f"handed to the agent: {st['state']}, {st['local']} local, "
-              f"{st['ahead']} ahead, {st['behind']} behind")
-        notify("egos: the agent is syncing")
-        return 0
+        # Everything else is deterministic: commit, rebase, push, apply,
+        # check. Only a conflict git cannot settle reaches an agent, from
+        # inside sync_deterministic.
+        if rebase_in_progress():
+            return sync_hand_over(conflicted_files())
+        return sync_deterministic(st, remote)
 
     if cmd == "panel":
         # Everything the bar panel renders, in one call - four separate
