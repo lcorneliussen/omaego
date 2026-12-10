@@ -443,6 +443,29 @@ def slugify(name):
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "profile"
 
 
+def inner_profile_name(name, slug=""):
+    """What to call the one profile directory inside an ego's data dir.
+
+    Chromium names a web app's window chrome-<host><path>-<profile dir>. The
+    data dir is nowhere in it and --class does not apply to an --app window, so
+    egos that all keep their profile in Chrome's default "Default" hand every
+    one of them the same window, and nothing on the desktop can tell whose it
+    is. Letters and digits only: the dock, the titlebars and omacast all split
+    that class on its last dash to find the profile, so a dash in here would
+    eat into the app's own name."""
+    return (re.sub(r"[^A-Za-z0-9]", "", name)
+            or re.sub(r"[^A-Za-z0-9]", "", slug).title() or "Ego")
+
+
+def unique_profile_name(name, slug="", taken=()):
+    """The same, kept apart from the inner names other egos already use: two
+    egos reduced to one name would collide all over again."""
+    inner = inner_profile_name(name, slug)
+    while inner in taken:
+        inner += "2"
+    return inner
+
+
 def profiles():
     """Registered profiles, newest-listed last. slug -> dict."""
     out = {}
@@ -683,11 +706,14 @@ def set_engine(slug, eng, profile="keep"):
         (d / ".profile-name").write_text(ego["name"] + "\n")
         if backup and (backup / ".ego-color").exists():
             shutil.copy(backup / ".ego-color", d / ".ego-color")
-        (d / ".profile-dir").unlink(missing_ok=True)
+        inner = unique_profile_name(ego["name"], slug,
+                                    {p["profile_dir"]
+                                     for s, p in profiles().items() if s != slug})
+        (d / ".profile-dir").write_text(inner + "\n")
         if profile != "empty":
             src_dir, sub = profile
             subprocess.run(["cp", "-a", "--reflink=auto", str(Path(src_dir) / sub),
-                            str(d / "Default")], check=True)
+                            str(d / inner)], check=True)
     # A lock or a host manifest left by the old browser would point the new one
     # at a process and a config dir that are not its own.
     for stale in list(d.glob("Singleton*")) + list(d.glob("NativeMessagingHosts/*.json")):
@@ -754,9 +780,12 @@ def import_profile(data_dir, subdir, name=None, eng=None):
     if dest.exists():
         raise SystemExit(f"profile {slug!r} already exists at {dest}")
     dest.mkdir(parents=True)
-    print(f"copying {src} -> {dest / 'Default'} ...")
-    subprocess.run(["cp", "-a", str(src), str(dest / "Default")], check=True)
+    inner = unique_profile_name(name, slug,
+                                {p["profile_dir"] for p in profiles().values()})
+    print(f"copying {src} -> {dest / inner} ...")
+    subprocess.run(["cp", "-a", str(src), str(dest / inner)], check=True)
     (dest / ".profile-name").write_text(name + "\n")
+    (dest / ".profile-dir").write_text(inner + "\n")
     (dest / ".engine").write_text((eng or engine())["id"] + "\n")
     ensure_native_hosts(dest)
     write_desktop_entries()
@@ -814,6 +843,14 @@ def add_profile(name, eng=None, existing=False):
             DEFAULT_MARK.write_text(slug + "\n")
     else:
         d.mkdir(parents=True)
+        # Name the inner profile directory after the ego before the browser
+        # creates it, so this ego's web app windows say which ego they are
+        # from their first launch. An adopted ego is the browser's own data
+        # dir, where that directory is Chrome's own "Default".
+        (d / ".profile-dir").write_text(
+            unique_profile_name(name, slug,
+                                {p["profile_dir"] for p in profiles().values()})
+            + "\n")
     (d / ".profile-name").write_text(name + "\n")
     (d / ".engine").write_text(eng["id"] + "\n")
     if mine and decl[mine].get("color"):
@@ -1322,6 +1359,99 @@ def installed_apps():
             {"name": name, "icon": icon, "url": app.group(1),
              "key": key, "exec": m.group(1), "desktop": f.name})
     return out
+
+
+def webapp_window_class(url, profile_dir="Default", prefix="chrome-"):
+    """The window class Chromium gives a web app opened at this URL.
+
+    What omarchy-webapp-window-class prints - the host, the path, then the
+    inner profile directory - except that it hardcodes "Default" and the
+    chrome- prefix. Neither holds here: an ego's profile directory carries the
+    ego's name (see `omaego restructure`), and an ego on Brave or Edge opens
+    brave- and msedge- windows."""
+    address = re.split(r"[?#]", url.split("://", 1)[-1], maxsplit=1)[0]
+    host, slash, rest = address.partition("/")
+    host = host.split("@")[-1].split(":")[0].lower()
+    path = (slash + rest) or "/"
+    return f"{prefix}{host}_{path}-{profile_dir}".replace("/", "_")
+
+
+def set_window_class(desktop, cls):
+    """Point one launcher's StartupWMClass at the window it really opens."""
+    f = DESKTOP_DIR / desktop
+    try:
+        txt = f.read_text()
+    except OSError:
+        return False
+    if re.search(r"^StartupWMClass=", txt, re.M):
+        new = re.sub(r"^StartupWMClass=.*$", f"StartupWMClass={cls}", txt,
+                     flags=re.M)
+    else:
+        new = txt.rstrip("\n") + f"\nStartupWMClass={cls}\n"
+    if new == txt:
+        return False
+    f.write_text(new)
+    return True
+
+
+def fix_app_window_classes(slug=None):
+    """Rewrite installed web apps' StartupWMClass for the window their ego's
+    browser now opens, and return how many launchers changed.
+
+    omarchy writes "-Default" into every one of them, which stops being true
+    the moment an ego's profile directory carries its name - and was never
+    true for an ego on Brave or Edge. The launcher, the dock, the titlebars and
+    omacast all find a window's app by this line."""
+    egos = profiles()
+    n = 0
+    for s, apps in installed_apps().items():
+        if slug and s != slug:
+            continue
+        p = egos.get(s)
+        if not p:
+            continue
+        for a in apps:
+            if set_window_class(a["desktop"],
+                                webapp_window_class(a["url"], p["profile_dir"],
+                                                    p["engine"]["app"])):
+                n += 1
+    if n:
+        subprocess.run(["update-desktop-database", str(DESKTOP_DIR)],
+                       capture_output=True)
+    return n
+
+
+def rename_local_state_profile(data_dir, old, new):
+    """Tell the browser its profile directory has a new name.
+
+    Chrome caches what it knows about its profiles in Local State, keyed by
+    directory name. It recovers from that key being gone - it re-adds the
+    directory and keeps everything in it - but the old entry stays behind as a
+    profile that no longer exists, wearing this one's name and avatar. Moving
+    it over keeps both right. Only safe while that browser is closed."""
+    f = data_dir / "Local State"
+    try:
+        st = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return False
+    p = st.get("profile")
+    if not isinstance(p, dict):
+        return False
+    cache = p.get("info_cache")
+    if isinstance(cache, dict) and old in cache:
+        cache[new] = cache.pop(old)
+    if p.get("last_used") == old:
+        p["last_used"] = new
+    for key in ("last_active_profiles", "profiles_order"):
+        if isinstance(p.get(key), list):
+            p[key] = [new if x == old else x for x in p[key]]
+    try:
+        tmp = f.with_name("Local State.omaego-new")
+        tmp.write_text(json.dumps(st, separators=(",", ":")))
+        tmp.replace(f)
+    except OSError:
+        return False
+    return True
 
 
 def icon_path(name):
@@ -4913,6 +5043,9 @@ def app_add(slug, keys, name_tpl=None, url=None, display=None, want_rule=False,
                   "would be wrong")
         elif domain:
             print(f"      --rule would add:  https://*{domain}/* -> {ego['name']}")
+    # omarchy names the window it thinks a web app opens, which is always
+    # -Default; this ego's window carries its own profile directory.
+    fix_app_window_classes(slug)
     return 0
 
 
@@ -5014,8 +5147,9 @@ opens on the workspace you are on - never by switching desktops.
   omaego setup [--no-google-signin | --google-signin]
                          first-run wiring: handler, desktop entries, rules file,
                          and Google sign-in for Chromium (on unless turned off)
-  omaego restructure     name each inner profile dir after its ego, so web-app
-                         windows identify their ego (rarely needed)
+  omaego restructure     name each inner profile dir after its ego, so a web
+                         app's window says which ego opened it (once per
+                         machine; egos made since are named already)
 
 Flags: --incognito / --private / --private-window / --inprivate
 Rules: ~/.config/omaego/rules.toml
@@ -5294,33 +5428,58 @@ def main(argv):
         return 0
 
     if cmd == "restructure":
-        # Rename each data dir's inner profile from "Default" to the profile's
-        # own name, so web-app windows come out as chrome-<app>__-<Name> and can
-        # be attributed to a profile (and no longer collide between profiles).
-        if chrome_running():
-            print("Quit Chrome completely first - renaming a profile directory "
-                  "under a running instance corrupts it.", file=sys.stderr)
-            return 1
-        changed = 0
-        for slug, prof in profiles().items():
+        # Rename each data dir's inner profile from "Default" to the ego's own
+        # name, so a web app's window comes out as chrome-<app>__-<Ego> rather
+        # than chrome-<app>__-Default for every ego at once. The profile
+        # directory is the only thing of ours Chromium puts in an --app
+        # window's class: not the data dir, and not --class.
+        #
+        # One ego at a time, by its own SingletonLock: a rename under the
+        # running instance that holds the directory open would corrupt it, but
+        # another ego's browser is another process on another data dir and has
+        # no part in it.
+        changed, open_now = 0, []
+        egos = profiles()
+        taken = {p["profile_dir"] for p in egos.values()
+                 if p["profile_dir"] != "Default"}
+        for slug, prof in egos.items():
             if prof["profile_dir"] != "Default":
-                print(f"  {slug}: already {prof['profile_dir']}")
+                print(f"  {prof['name']}: already {prof['profile_dir']}")
                 continue
-            inner = re.sub(r"[^A-Za-z0-9]", "", prof["name"]) or slug.title()
+            if prof["data_dir"].is_symlink():
+                # An adopted ego IS the browser's own config dir. Renaming
+                # Default in there would take the user's own Chrome with it.
+                print(f"  {prof['name']}: the browser's own profile, left alone")
+                continue
+            if ego_running(prof["data_dir"]):
+                open_now.append(prof["name"])
+                continue
+            inner = unique_profile_name(prof["name"], slug, taken)
             src, dst = prof["data_dir"] / "Default", prof["data_dir"] / inner
             if not src.is_dir():
-                print(f"  {slug}: no Default dir, skipped", file=sys.stderr)
+                print(f"  {prof['name']}: no Default dir, skipped", file=sys.stderr)
                 continue
             if dst.exists():
-                print(f"  {slug}: {inner} already exists, skipped", file=sys.stderr)
+                print(f"  {prof['name']}: {inner} already exists, skipped",
+                      file=sys.stderr)
                 continue
             src.rename(dst)                      # same filesystem: instant
             (prof["data_dir"] / ".profile-dir").write_text(inner + "\n")
-            print(f"  {slug}: Default -> {inner}")
+            rename_local_state_profile(prof["data_dir"], "Default", inner)
+            taken.add(inner)
+            print(f"  {prof['name']}: Default -> {inner}")
             changed += 1
         if changed:
             write_desktop_entries()
-        print(f"{changed} profile(s) restructured")
+            n = fix_app_window_classes()
+            print(f"{changed} profile(s) restructured, "
+                  f"{n} web app launcher(s) now name their own window")
+        elif not open_now:
+            print("nothing to restructure")
+        if open_now:
+            print("still open, so left as they are: " + ", ".join(open_now))
+            print("close those browsers and run `omaego restructure` again")
+            return 1
         return 0
 
     if cmd == "rule":
@@ -6096,6 +6255,9 @@ def main(argv):
         os.environ.setdefault("OMAEGO_BIN", shutil.which("omaego") or "omaego")
         write_desktop_entries()
         print(f"  wrote desktop entries in {apps}")
+        n = fix_app_window_classes()
+        if n:
+            print(f"  fixed   {n} web app launcher(s) that named the wrong window")
         for line in skills_install():
             print(f"  skill:  {line}")
         subprocess.run(["update-desktop-database", str(apps)], capture_output=True)
@@ -6105,6 +6267,15 @@ def main(argv):
                         "x-scheme-handler/http", "x-scheme-handler/https",
                         "text/html"], capture_output=True)
         print("  registered as default browser")
+        # Egos whose web app windows are still indistinguishable from one
+        # another. One is fine: a collision needs two.
+        same = [p["name"] for p in profiles().values()
+                if p["profile_dir"] == "Default" and not p["data_dir"].is_symlink()]
+        if len(same) > 1:
+            print(f"\n{len(same)} egos keep their profile in Chrome's \"Default\", which is "
+                  "the one thing\n  Chromium puts in a web app window's name - so the "
+                  "launcher, the dock and\n  the titlebars cannot tell one ego's Calendar "
+                  "from another's:\n      omaego restructure")
         if not profiles() and eng["id"] in {e["id"] for e in adoptable()}:
             print(f"\nNext: omaego add \"Personal\" --existing   "
                   f"(your {eng['short']} profile, as it is, becomes the first ego)")

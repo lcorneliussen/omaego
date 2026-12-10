@@ -208,6 +208,14 @@ Separate data dirs are the only arrangement where the outside world can tell
 which identity a window belongs to. The cost is no in-browser profile switcher
 between egos; the gain is that each ego syncs to its own Google account.
 
+Inside its data dir, each ego's profile directory is named after the ego rather
+than left at Chrome's `Default` — because a web app's window is classed
+`chrome-<host><path>-<ProfileDir>`, and that directory is the only thing of ours
+in it. Egos that all keep their profile in `Default` open the same URL as the
+same window, and the launcher, the dock and the titlebars then cannot tell one
+ego's Calendar from another's. New egos are named from the start; a machine set
+up before this runs `omaego restructure` once, with those browsers closed.
+
 A window's ego is resolved from its process's `--user-data-dir`, not its class —
 see `docs/gotchas.md`, which is the part worth reading before changing anything.
 
