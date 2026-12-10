@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Stop this machine's real identities reaching a public repo.
+
+Both omaego repos are public, and the one thing that must never land in one is
+a real identity: an ego's name, a customer or tenant, one of your machines, an
+address you sign in with. AGENTS.md says so; this is the check that makes it
+hold. It has been needed: history had to be rewritten once, and a commit
+MESSAGE carried a tenant name past a reviewer who was only reading the diff.
+
+The list of forbidden words is never written down here. It is read from this
+machine every time the hook runs - the egos you have, what `egos.toml`
+declares, the hosts your rules route, the machines your remotes live on - so
+the check knows your identities without the repo ever containing one. A clone
+with no omaego config has nothing to look for and passes silently.
+
+    check-private-names --staged          what the index would commit
+    check-private-names --message FILE    a commit message
+    check-private-names --range A..B      commits about to be pushed
+    check-private-names --files F...       any files
+    check-private-names --words           what it looks for, and why
+
+A false positive is cleared one of two ways: add the word to
+`.git/info/private-names-allow` (one per line, never committed, so the
+allowance itself stays private), or commit with `--no-verify` when you are
+sure. `.git/info/private-names` adds words of your own the same way.
+"""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:            # python < 3.11
+    tomllib = None
+
+HOME = Path.home()
+EGO_ROOT = Path(os.environ.get("OMAEGO_ROOT", HOME / ".local/share/chrome-profiles"))
+CONFIG = HOME / ".config/omaego"
+
+# Words that are real but say nothing: every ego name and hostname is full of
+# them, and flagging them would make the hook useless. Generic by definition,
+# so this list is safe in a public repo.
+STOP = {
+    "the", "and", "for", "web", "app", "apps", "about", "mail", "cloud",
+    "data", "team", "teams", "infra", "infrastructure", "technik", "tech",
+    "group", "holding", "gmbh", "corp", "inc", "ltd", "test", "demo", "dev",
+    "prod", "staging", "local", "home", "work", "personal", "acme", "example",
+    "default", "main", "admin", "user", "users", "name", "server", "client",
+    "machine", "host", "box", "compose", "connect", "cockpit", "backend",
+    "frontend", "media", "online", "site", "run", "www", "com", "net", "org",
+    "de", "io", "co", "uk", "eu", "ch", "at", "us", "dk", "no", "se", "info",
+    "google", "googlemail", "gmail", "microsoft", "office", "outlook",
+    "sharepoint", "atlassian", "github", "gitlab", "bitbucket", "slack",
+    "zoom", "notion", "azure", "azurewebsites", "cloudapp", "cloudflare",
+    "cloudflareaccess", "aws", "noreply", "chrome", "chromium", "brave",
+    "edge", "omaego", "omarchy", "herdr", "claude", "anthropic", "openai",
+    "api", "git", "ssh", "tailscale", "lan", "arch", "linux", "mac", "macos",
+    # Tools, not identities: a remote is often named after what it runs.
+    "openclaw", "hermes", "rex", "codex", "gemini", "copilot", "ollama",
+}
+# Hosts everyone uses. They are in rules.toml because a rule routes them, not
+# because they are yours, and they belong in a README as themselves.
+PUBLIC = {
+    "github.com", "gitlab.com", "bitbucket.org", "atlassian.net", "zoom.us",
+    "sharepoint.com", "office.com", "office365.com", "microsoft.com",
+    "microsoftonline.com", "google.com", "googlemail.com", "gmail.com",
+    "slack.com", "notion.so", "linkedin.com", "x.com", "twitter.com",
+    "azurewebsites.net", "azure.com", "cloudapp.azure.com", "amazonaws.com",
+    "cloudflareaccess.com", "1password.com", "example.com", "localhost",
+    "odoo.com", "salesforce.com", "force.com", "site.com", "zendesk.com",
+    "freshdesk.com", "googleusercontent.com", "hubspot.com", "xing.com",
+}
+# A name is also matched whole, which is how multi-word identities are caught
+# without flagging each generic half: a two-word ego name is real, each
+# ordinary word in it is not.
+MIN_TOKEN = 3          # a three-letter ego name or slug is still one
+MIN_NAME_TOKEN = 4     # a session or remote name: a codename, not a word
+MIN_HOST_TOKEN = 5     # a machine like box-mbp-3 must not forbid "mbp"
+
+
+def git(*args):
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def toml(path):
+    if tomllib is None or not path.exists():
+        return {}
+    try:
+        return tomllib.loads(path.read_text())
+    except Exception:
+        return {}
+
+
+def domain(host):
+    """The registrable part of a host, or "" for a public service.
+
+    Single labels are no use here: the hosts in rules.toml are a mix of your
+    customers' and everyone's, and their words ("connect", "cockpit") are too
+    ordinary to forbid. The whole domain is specific enough to mean something.
+    """
+    host = re.sub(r"^[a-z]+://", "", host or "").split("/")[0]
+    host = host.strip().strip(".").lower()
+    labels = [l for l in host.split(".") if l and "*" not in l]
+    if len(labels) < 2:
+        return ""
+    reg = ".".join(labels[-2:])
+    if reg in PUBLIC or ".".join(labels[-3:]) in PUBLIC:
+        return ""
+    return reg if reg.split(".")[0] not in STOP else ""
+
+
+def add(out, text, why, min_token=MIN_TOKEN):
+    """Record one real name: the whole of it, and the parts worth matching."""
+    text = (text or "").strip()
+    if len(text) < 3:
+        return
+    parts = [p.lower() for p in re.split(r"[^A-Za-z0-9]+", text) if p]
+    if len(parts) > 1:
+        whole = r"[^A-Za-z0-9]{0,2}".join(re.escape(p) for p in parts)
+        out.setdefault(whole, why)
+    for p in parts:
+        if len(p) >= min_token and p not in STOP and not p.isdigit():
+            out.setdefault(re.escape(p), why)
+
+
+def forbidden():
+    """{regex: where it came from}, read from this machine."""
+    out, allow = {}, set()
+    gitdir = Path(git("rev-parse", "--git-dir").strip() or ".git")
+    for line in (gitdir / "info/private-names-allow").read_text().splitlines() \
+            if (gitdir / "info/private-names-allow").exists() else []:
+        if line.strip() and not line.startswith("#"):
+            allow.add(line.strip().lower())
+    for line in (gitdir / "info/private-names").read_text().splitlines() \
+            if (gitdir / "info/private-names").exists() else []:
+        if line.strip() and not line.startswith("#"):
+            out.setdefault(re.escape(line.strip().lower()),
+                           "your private-names file")
+
+    for d in sorted(EGO_ROOT.glob("*/")) if EGO_ROOT.exists() else []:
+        if not d.is_dir():
+            continue
+        add(out, d.name, "an ego on this machine")
+        try:
+            add(out, (d / ".profile-name").read_text(), "an ego on this machine")
+        except OSError:
+            pass
+
+    for e in toml(CONFIG / "egos.toml").get("ego", []):
+        add(out, e.get("slug"), "an ego in egos.toml")
+        add(out, e.get("name"), "an ego in egos.toml")
+        for a in e.get("accounts", []) or []:
+            if isinstance(a, str) and "@" in a:
+                out.setdefault(re.escape(a.lower()), "an address in egos.toml")
+                d = domain(a.split("@", 1)[1])
+                if d:
+                    add(out, d, "a domain you sign in to", MIN_HOST_TOKEN)
+        for r in e.get("remote", []) or []:
+            # `remote add` writes the kind into the name ("herdr compose"), and
+            # the kind is nobody's identity: drop it before matching, or the
+            # phrase would be forbidden while neither half is.
+            name = re.sub(r"^(herdr-app|herdr|hc|tui|web|rex)\b[\s_-]*", "",
+                          r.get("name") or "", flags=re.I)
+            add(out, name, "a remote in egos.toml", MIN_NAME_TOKEN)
+            add(out, r.get("session"), "a remote in egos.toml", MIN_NAME_TOKEN)
+            add(out, r.get("machine"), "one of your machines", MIN_HOST_TOKEN)
+            add(out, (r.get("ssh") or "").split("@")[-1],
+                "one of your machines", MIN_HOST_TOKEN)
+
+    for r in toml(CONFIG / "rules.toml").get("rule", []):
+        add(out, r.get("profile"), "an ego a rule names")
+        d = domain(r.get("url") or r.get("match") or "")
+        if d:
+            add(out, d, "a host you route", len(d))      # whole domain only
+
+    hosts = CONFIG / "account-hosts"
+    for line in hosts.read_text().splitlines() if hosts.exists() else []:
+        d = domain(line) if line.strip() and not line.startswith("#") else ""
+        if d:
+            add(out, d, "a host in account-hosts", len(d))
+
+    # Your own name is the repo's author, not an identity it has to hide: the
+    # LICENSE and the PKGBUILD say it on purpose. Same for your github handle.
+    for word in re.split(r"[^A-Za-z0-9]+",
+                         git("config", "user.name") + " "
+                         + git("config", "user.email")):
+        if len(word) > 2:
+            allow.add(word.lower())
+
+    return {p: why for p, why in out.items()
+            if p.lower().replace("\\", "") not in allow}
+
+
+def hits(patterns, lines):
+    """[(line number, the word as written, why)] for one numbered text."""
+    found = []
+    for num, text in lines:
+        for pat, why in patterns.items():
+            m = re.search(rf"(?<![A-Za-z0-9]){pat}(?![A-Za-z0-9])", text, re.I)
+            if m:
+                found.append((num, m.group(0), why, text.strip()[:120]))
+    return found
+
+
+DIFF = ("diff", "-U0", "--no-prefix", "--no-color", "--no-ext-diff")
+
+
+def added_lines(diff):
+    """[(where, number, text)] for every line a diff adds, paths included."""
+    out, path, num = [], "", 0
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            path = "" if line[4:] == "/dev/null" else line[4:]
+            if not path:
+                continue
+            out.append((path, 0, path))          # the path itself can name one
+        elif line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            num = int(m.group(1)) if m else 0
+        elif line.startswith("+") and not line.startswith("+++"):
+            out.append((path, num, line[1:]))
+            num += 1
+        elif not line.startswith("-"):
+            num += 1
+    return out
+
+
+def report(what, found):
+    sys.stderr.write(f"\nreal names in {what}:\n\n")
+    for where, word, why, text in found:
+        sys.stderr.write(f"  {where}: {word}  ({why})\n      {text}\n")
+    sys.stderr.write(
+        "\nBoth repos are public (AGENTS.md): use Acme / Personal / Work and\n"
+        "hosts under example.com instead. If one of these is a false positive,\n"
+        "add the word to .git/info/private-names-allow, or commit with\n"
+        "--no-verify if you are sure.\n\n")
+
+
+def main(argv):
+    mode = argv[0] if argv else "--staged"
+    rest = argv[1:]
+    pats = forbidden()
+    if mode == "--words":
+        for pat, why in sorted(pats.items()):
+            print(f"{pat}\t{why}")
+        return 0
+    if not pats:
+        return 0                     # no omaego here: nothing to protect
+    found, what = [], mode
+    if mode == "--staged":
+        what = "what you are committing"
+        for path, num, text in added_lines(git(*DIFF, "--cached")):
+            found += [(f"{path}:{num}" if num else path, w, y, t)
+                      for num2, w, y, t in hits(pats, [(num, text)])]
+    elif mode == "--message":
+        what = "the commit message"
+        lines = Path(rest[0]).read_text().splitlines()
+        found = [(f"line {n}", w, y, t) for n, w, y, t in
+                 hits(pats, [(i + 1, l) for i, l in enumerate(lines)
+                             if not l.startswith("#")])]
+    elif mode == "--range":
+        what = f"the commits you are pushing ({rest[0]})"
+        for path, num, text in added_lines(git(*DIFF, rest[0])):
+            found += [(f"{path}:{num}" if num else path, w, y, t)
+                      for _, w, y, t in hits(pats, [(num, text)])]
+        msgs = git("log", "--format=%H%x00%B%x00", rest[0]).split("\0")
+        for sha, body in zip(msgs[::2], msgs[1::2]):
+            found += [(f"message {sha.strip()[:8]}", w, y, t)
+                      for _, w, y, t in hits(pats, [(0, body)])]
+    elif mode == "--files":
+        what = "those files"
+        for f in rest:
+            try:
+                lines = Path(f).read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            found += [(f"{f}:{n}", w, y, t) for n, w, y, t in
+                      hits(pats, [(i + 1, l) for i, l in enumerate(lines)])]
+    else:
+        sys.stderr.write(__doc__.split("\n\n")[3] + "\n")
+        return 2
+    seen, unique = set(), []
+    for where, word, why, text in found:
+        if (where, word.lower()) not in seen:
+            seen.add((where, word.lower()))
+            unique.append((where, word, why, text))
+    found = unique
+    if found:
+        report(what, found)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Turn on the hooks that keep real names out of these public repos. Run once
+# per clone: core.hooksPath is local config, so it is not something a repo can
+# bring with it.
+#
+# omaego-bar gets the same hooks pointed at this checkout rather than a copy of
+# its own: it ships no scripts of its own on purpose (the plugin marketplace
+# scanner flags a repo that carries an installer), and one copy cannot drift.
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+root=$(cd "$here/.." && pwd)
+
+on() {
+  git -C "$1" config core.hooksPath "$2"
+  echo "  $(basename "$1"): $2"
+}
+echo "hooks:"
+on "$root" scripts/githooks
+sibling=$(cd "$root/../omaego-bar" 2>/dev/null && pwd || true)
+if [ -n "$sibling" ] && git -C "$sibling" rev-parse --git-dir >/dev/null 2>&1; then
+  on "$sibling" "$here/githooks"
+fi
+n=$("$here/check-private-names" --words | wc -l)
+echo "watching for $n names read from this machine (scripts/check-private-names --words)"

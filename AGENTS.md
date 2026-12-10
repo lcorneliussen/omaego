@@ -63,6 +63,18 @@ appear in them. The images in this README come the same way from
 `scripts/readme-media.sh`, which also serves every page it shows as a local
 mock.
 
+`scripts/install-hooks` makes that a check rather than a habit: a pre-commit,
+commit-msg (the message is where one got through once) and pre-push hook run
+`scripts/check-private-names`, which reads the identities off *this machine* -
+your egos, `egos.toml`, the hosts your rules route, the machines your remotes
+live on - and refuses anything that names one. The list is never written down
+in the repo, so the check knows your identities without the repo containing
+any. Run it once per clone; it also points `../omaego-bar` at the same hooks,
+since that repo ships no scripts of its own. `--words` shows what it looks
+for, `.git/info/private-names-allow` clears a false positive (one word a line,
+never committed), `.git/info/private-names` adds words of your own, and
+`--no-verify` is the way past it when you are sure.
+
 ## Verifying changes
 
 Anything that opens walker, the panel or a window gets driven in an **omabox**

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Both omaego repos are public, and nothing about this machine's identities
+# goes in one (AGENTS.md). check-private-names reads those identities from the
+# machine - never from the repo - and looks for them in what you are about to
+# commit. Install with scripts/install-hooks; bypass once with --no-verify.
+exec "$(dirname "$(readlink -f "$0")")/../check-private-names" --staged

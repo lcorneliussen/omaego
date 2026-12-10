@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The message too: a tenant name once went past a review that was only reading
+# the diff, and rewriting history to get it back out took an afternoon.
+exec "$(dirname "$(readlink -f "$0")")/../check-private-names" --message "$1"

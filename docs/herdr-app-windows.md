@@ -117,16 +117,16 @@ On herdr-core 0.1.23 / herdr-app 0.1.20 / omarex 0.1.0, 7 December 2026:
    variables all do what the table says.
 2. `hc` under `script` on a pty drew the herdr-core picker ("+ new · a shell
    here"), so bare `hc` is the TUI.
-3. `omaego remote add lars hc lco-ser9 default` + `remote open` → a ghostty
-   window classed `TUI.omaego.lars.hc` running
+3. `omaego remote add work hc box default` + `remote open` → a ghostty
+   window classed `TUI.omaego.work.hc` running
    `omaego-remote … -- bash -lc 'HC_SESSION=default; … exec hc'`, with `hc` in
    its process tree.
-4. `omaego remote add lars herdr-app lco-ser9 default` + `remote open` → a
-   window classed `omaego.lars.herdr-app` with its own home; opening it again
+4. `omaego remote add work herdr-app box default` + `remote open` → a
+   window classed `omaego.work.herdr-app` with its own home; opening it again
    raised that window instead of starting a second.
-5. `omaego remote add lars rex lco-mbp-26-1 wtc-dogfood` + `remote open` →
-   `omarex --class omaego.lars.rex-wtc-dogfood --server ssh://lco-mbp-26-1
-   wtc-dogfood` drew the Mac's Rex sessions, in the session named.
+5. `omaego remote add work rex mac beta` + `remote open` →
+   `omarex --class omaego.work.rex-beta --server ssh://mac beta` drew the
+   Mac's Rex sessions, in the session named.
 
 Not run live: a `herdr-app` remote on **another** machine, because the first
 click registers that machine in this machine's herdr-core (`hc machine add
