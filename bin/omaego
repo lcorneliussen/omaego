@@ -36,9 +36,11 @@ LOG = Path.home() / ".cache/omaego.log"
 ROUTES = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omaego/routes.jsonl"
 
 
-def log_route(url, ego, reason):
+def log_route(url, ego, reason, ws=None):
     """Record where a link went, to learn rules from later.
 
+    ws is the desktop the link was routed to, which is the one thing about a
+    link that goes somewhere surprising that cannot be worked out afterwards.
     Only the host and the first two path segments are kept - enough to propose
     a glob like https://git.example.com/acme/*, and short of recording what was
     actually read. Query strings and fragments are dropped; they carry tokens.
@@ -50,10 +52,12 @@ def log_route(url, ego, reason):
         u = urlsplit(url)
         path = "/".join(u.path.strip("/").split("/")[:2])
         ROUTES.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"t": int(time.time()), "ego": ego, "why": reason,
+               "host": (u.hostname or "").lower(), "path": path}
+        if ws is not None:
+            rec["ws"] = ws
         with ROUTES.open("a") as f:
-            f.write(json.dumps({"t": int(time.time()), "ego": ego,
-                                "why": reason, "host": (u.hostname or "").lower(),
-                                "path": path}) + "\n")
+            f.write(json.dumps(rec) + "\n")
     except Exception:
         pass
 
@@ -895,6 +899,42 @@ def window_data_dir(pid):
     return m.group(1).rstrip("/") if m else None
 
 
+def special_workspace():
+    """The special workspace lying over the focused monitor, if any.
+
+    Hyprland keeps reporting the normal workspace as the active one while a
+    special workspace - Omarchy's Quake console - is on top of it, so a link
+    opened from there looks like it came from the desktop underneath.
+    """
+    for m in hyprctl("monitors") or []:
+        if m.get("focused"):
+            return (m.get("specialWorkspace") or {}).get("name") or ""
+    return ""
+
+
+def caller_chain(limit=8):
+    """Who asked us to open this: the /proc ancestry, nearest first.
+
+    Logged, never acted on. A link clicked in a terminal reaches us through
+    xdg-open and gio, both of which exit immediately, so the window that asked
+    is often already out of reach by the time we look - and finding out
+    whether it is, is the point.
+    """
+    out, pid = [], os.getpid()
+    for _ in range(limit):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            comm = stat[stat.index("(") + 1:stat.rindex(")")]
+            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        out.append(f"{comm}[{pid}]")
+        if ppid <= 1:
+            break
+        pid = ppid
+    return " < ".join(out)
+
+
 def browsers_here():
     """Browser presence on the active workspace: [(address, wm_class, focused)].
 
@@ -953,7 +993,69 @@ def browsers_here():
         is_app = cls.startswith(APP_PREFIXES) and cls not in known
         found.append((None if is_app else c["address"], prof,
                       (not is_app) and c["address"] == active))
+    special = special_workspace()
+    log("desktop: ws=%s%s [%s]" % (
+        ws, f" under {special}" if special else "",
+        ", ".join(f"{cls}{'*' if foc else ''}{'' if a else ' (no tabs)'}"
+                  for a, cls, foc in found) or "no ego here"))
     return found
+
+
+def window_workspace(address):
+    """The workspace id one window is on, or None if it is gone."""
+    for c in hyprctl("clients") or []:
+        if c.get("address") == address:
+            return c.get("workspace", {}).get("id")
+    return None
+
+
+def keep_window_here(target, ws, before, timeout=8.0):
+    """Put the window a launch has just opened on the desktop that asked for it.
+
+    A link is handed to the browser process that already owns the ego's data
+    dir, and that process raises its own last-used window before it makes the
+    new one. The compositor follows that activation (focus_on_activate), and
+    with initial_workspace_tracking off a window maps wherever the focus has
+    ended up by then - so a link clicked in a terminal here opens a browser
+    window three desktops away, and takes the desktop with it on the way.
+    Chrome has no switch for this, and the window is not ours to place before
+    it exists: so wait for it, and move it back.
+
+    before is every window address there was before the launch. Landing on the
+    right desktop is the normal case and costs one poll.
+    """
+    if not isinstance(ws, int) or ws < 1:
+        return                      # a special workspace is nobody's desktop
+    want = str(target["data_dir"]).rstrip("/") if target.get("managed") else None
+    deadline = time.time() + timeout
+    addr = None
+    while not addr and time.time() < deadline:
+        for c in hyprctl("clients") or []:
+            a = c.get("address")
+            if not a or a in before:
+                continue
+            cls = c.get("class", "")
+            if cls == target["wm_class"] or (
+                    want and is_browser_class(cls)
+                    and window_data_dir(c.get("pid")) == want):
+                addr = a
+                break
+        if not addr:
+            time.sleep(0.1)
+    if not addr:
+        log(f"no new window of {target['name']} appeared within {timeout:g}s")
+        return
+    got = window_workspace(addr)
+    if got == ws:
+        return
+    log(f"new window opened on workspace {got}, moving it back to {ws}")
+    dispatch(f"hl.dsp.window.move({{ workspace = '{ws}', "
+             f"window = 'address:{addr}', follow = false }})")
+    # The same activation that carried the window away carried the desktop
+    # with it. Go back to the one the link was clicked on, and show it there.
+    if current_workspace() != ws:
+        dispatch(f"hl.dsp.focus({{ workspace = '{ws}' }})")
+    focus(addr, confirm=False)
 
 
 def focus(address, confirm=True):
@@ -1722,9 +1824,12 @@ def open_url(url=None, incognito=False):
 
     # Focus the profile's window on this desktop so the tab lands here, not on
     # whatever desktop that profile last had focus on.
-    log_route(routing_url or url, target["name"], why or "fallback")
-
     addr = next((a for a, cls, _ in here if cls == target["wm_class"] and a), None)
+    ws = current_workspace()
+    log_route(routing_url or url, target["name"], why or "fallback", ws)
+    log(f"route: {target['name']} why={why or 'fallback'} "
+        + (f"tab into {addr}" if addr
+           else "no window of it here, so a new one on this desktop"))
     if as_app:
         launch(target, url, as_app=True)
     elif incognito:
@@ -1736,11 +1841,15 @@ def open_url(url=None, incognito=False):
             focus(addr)
             launch(target, url)
         else:
+            before = {c.get("address") for c in hyprctl("clients") or []}
             launch(target, url, new_window=True)
+            keep_window_here(target, ws, before)
     elif addr:
         focus(addr)          # plain "open browser" and one is already here
     else:
+        before = {c.get("address") for c in hyprctl("clients") or []}
         launch(target, new_window=True)
+        keep_window_here(target, ws, before)
 
 
 # --- agent browser sessions -------------------------------------------------------
@@ -5167,6 +5276,7 @@ QUIET_PAIRS = {("remote", "warm")}
 def main(argv):
     if not (argv and (argv[0] in QUIET or tuple(argv[:2]) in QUIET_PAIRS)):
         log(f"argv={argv}")
+        log(f"asked by: {caller_chain()}")
     # Before any flag handling: browse passes text to type, which may look
     # like a flag or a URL, and its own options.
     if argv[:1] == ["browse"]:
