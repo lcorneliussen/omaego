@@ -443,6 +443,60 @@ def default_slug():
         return None
 
 
+# --- home desktops ----------------------------------------------------------
+#
+# Which ego a desktop belongs to. A home desktop is not somewhere links are
+# sent: a link always opens where it was clicked, and nothing omaego does
+# switches desktops. It answers a different question - whose space is this -
+# so that opening a browser on space 3, or clicking a link there before any
+# browser is up, starts the ego that space is for rather than the one fallback
+# ego the whole machine shares.
+
+HOME_MARK = ".home-space"
+
+
+def parse_spaces(text):
+    """Workspace ids out of a .home-space file or a command line: "3 4", "3,4"."""
+    return sorted({int(w) for w in re.findall(r"\d+", text or "") if int(w) > 0})
+
+
+def read_home(d):
+    """One ego's home desktops, from the .home-space file in its data dir."""
+    try:
+        return parse_spaces((d / HOME_MARK).read_text())
+    except OSError:
+        return []
+
+
+def home_spaces():
+    """slug -> [workspace id], for every ego that claims a desktop."""
+    return {d.name: w for d in sorted(EGO_ROOT.glob("*/")) if d.is_dir()
+            for w in [read_home(d)] if w}
+
+
+def write_home(slug, spaces):
+    f = EGO_ROOT / slug / HOME_MARK
+    if spaces:
+        f.write_text(" ".join(str(w) for w in sorted(set(spaces))) + "\n")
+    elif f.exists():
+        f.unlink()
+
+
+def set_home_spaces(slug, spaces):
+    """Give one ego these desktops and no others.
+
+    A desktop belongs to one ego, so claiming it here takes it off whoever had
+    it: two egos quietly competing for the same space would make what opens
+    there depend on file order, which is no way to answer "whose space is
+    this"."""
+    spaces = sorted(set(spaces))
+    for other, had in home_spaces().items():
+        if other != slug and any(w in spaces for w in had):
+            write_home(other, [w for w in had if w not in spaces])
+    write_home(slug, spaces)
+    return spaces
+
+
 def slugify(name):
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "profile"
 
@@ -482,6 +536,7 @@ def profiles():
         dirfile = d / ".profile-dir"
         inner = dirfile.read_text().strip() if dirfile.exists() else "Default"
         out[slug] = {
+            "home": read_home(d),
             "slug": slug,
             "name": name,
             "data_dir": d,
@@ -1001,6 +1056,21 @@ def browsers_here():
     return found
 
 
+def home_ego(by_class, ws=None):
+    """The ego whose home this desktop is, if one claims it.
+
+    Two egos claiming one space should not happen - setting a home takes the
+    space off its old owner - but a hand-edited egos.toml can manage it, so
+    the file's order decides and every machine then answers the same.
+    """
+    ws = current_workspace() if ws is None else ws
+    if not isinstance(ws, int):
+        return None                      # a special workspace is nobody's home
+    owners = sorted((t for t in by_class.values() if ws in (t.get("home") or [])),
+                    key=ego_sort_key())
+    return owners[0] if owners else None
+
+
 def window_workspace(address):
     """The workspace id one window is on, or None if it is gone."""
     for c in hyprctl("clients") or []:
@@ -1356,12 +1426,13 @@ def add_rule(pattern, ego_name):
         f.write(f'\n[[rule]]\nurl = "{pattern}"\nprofile = "{ego_name}"\n')
 
 
-def ask_account(label, patterns, by_class, here):
+def ask_account(label, patterns, by_class, here, home=None):
     """Ask whose account this is, and whether to remember it. Returns a target."""
     # Wide enough for the longest ego name and the "not on this desktop" mark:
     # the menu cuts a row rather than wrapping it, and a cut row reads as a
     # broken menu.
-    chosen = pick(ego_options(by_class, first={cls for _, cls, _ in here}),
+    chosen = pick(ego_options(by_class, first={cls for _, cls, _ in here},
+                              home=home and home["slug"]),
                   f"{label} is one account — open it in…", width=560)
     target = resolve_choice(chosen) if chosen is not None else None
     if target is None:
@@ -1695,20 +1766,23 @@ def close_ego(slug):
     return len(cmds)
 
 
-def ego_options(by_class, first=()):
-    """Picker rows: every ego, the ones on this desktop first.
+def ego_options(by_class, first=(), home=None):
+    """Picker rows: every ego, the ones on this desktop first, then its home ego.
 
     When some egos ARE on this desktop, the others are marked - picking one of
     those opens a new window rather than reusing a tab, and that is worth
     knowing before you pick. When nothing is here the prompt already says so,
-    and marking every row would just be noise.
+    and marking every row would just be noise. The desktop's own ego says so
+    either way: it is the answer Enter should give.
     """
     order = sorted(by_class.items(), key=lambda ct, k=ego_sort_key(): k(ct[1]))
     here_first = [t for c, t in order if c in first]
     rest = [t for c, t in order if c not in first]
+    rest.sort(key=lambda t: t["slug"] != home)
     mark = " · not on this desktop" if here_first else ""
     rows = [(t["name"], t) for t in here_first]
-    rows += [(t["name"] + mark, t) for t in rest]
+    rows += [(t["name"] + (" · this desktop's ego" if t["slug"] == home else mark), t)
+             for t in rest]
     rows.append(("+ New ego…", "__new__"))
     return rows
 
@@ -1754,6 +1828,8 @@ def open_url(url=None, incognito=False):
         # profile instead of asking.
         by_class = {c: t for c, t in by_class.items() if t["managed"]}
     here = [w for w in browsers_here() if w[1] in by_class]
+    ws = current_workspace()
+    home = home_ego(by_class, ws)
 
     # 1. An explicit rule wins, but still opens on this desktop.
     source_class = next((cls for _, cls, foc in here if foc), None)
@@ -1785,29 +1861,35 @@ def open_url(url=None, incognito=False):
             and len(by_class) > 1 and os.environ.get("OMAEGO_NO_ASK") != "1"):
         scope = account_scope(routing_url)
     if scope:
-        target = ask_account(*scope, by_class, here)
+        target = ask_account(*scope, by_class, here, home)
         if target is None:
             return
         why = "picked"
 
-    # 3. Otherwise prefer a browser already on this desktop.
+    # 3. A link clicked in a browser stays with that browser's ego, whatever
+    # else this desktop is for: following a link should not change who you are.
     if target is None and here:
         focused = [cls for _, cls, foc in here if foc]
-        distinct = {cls for _, cls, _ in here}
         if focused:
             target = by_class[focused[0]]
-            why = why or "workspace"
-        elif len(distinct) == 1:
-            target = by_class[distinct.pop()]
-            why = why or "workspace"
-        else:
-            # More than one ego here: take the first in tiling order rather than
-            # interrupting with a picker. A rule still overrides, and the picker
-            # remains for a workspace with no ego at all.
-            target = by_class[next(cls for _, cls, _ in here)]
-            why = why or "workspace"
+            why = why or "focused"
 
-    # 4. Nothing here: ask which ego to start on this desktop.
+    # 4. Then whose desktop this is. Ahead of a window that merely happens to
+    # be here: a home desktop is a decision, an open window is where something
+    # was left.
+    if target is None and home is not None:
+        target = home
+        why = why or "home"
+
+    # 5. Then any ego already on this desktop - the first in tiling order when
+    # several are, rather than interrupting with a picker.
+    if target is None and here:
+        distinct = {cls for _, cls, _ in here}
+        target = by_class[next(cls for _, cls, _ in here)
+                          if len(distinct) > 1 else distinct.pop()]
+        why = why or "workspace"
+
+    # 6. Nothing here and no home: ask which ego to start on this desktop.
     if target is None and by_class and (len(by_class) == 1 or not picker()):
         # One place it could go, or no menu to ask with: open it rather than
         # drop it. The fallback ego if there is one, else the first there is.
@@ -1816,7 +1898,7 @@ def open_url(url=None, incognito=False):
                       sorted(by_class.values(), key=lambda t: t["name"])[0])
         why = why or "only choice"
     if target is None:
-        chosen = pick(ego_options(by_class),
+        chosen = pick(ego_options(by_class, home=home and home["slug"]),
                       "No ego on this desktop — open link in…", width=560)
         if chosen is None:
             return
@@ -1828,7 +1910,6 @@ def open_url(url=None, incognito=False):
     # Focus the profile's window on this desktop so the tab lands here, not on
     # whatever desktop that profile last had focus on.
     addr = next((a for a, cls, _ in here if cls == target["wm_class"] and a), None)
-    ws = current_workspace()
     log_route(routing_url or url, target["name"], why or "fallback", ws)
     log(f"route: {target['name']} why={why or 'fallback'} "
         + (f"tab into {addr}" if addr
@@ -3005,6 +3086,10 @@ def load_declared():
             out[e["slug"]] = {
                 "name": e.get("name") or e["slug"].title(),
                 "color": (e.get("color") or "").lstrip("#") or None,
+                # The desktops this ego is for. Workspace numbers mean the
+                # same thing on every machine here, so they sync like the rest;
+                # a machine that disagrees just edits its own file.
+                "home": parse_spaces(str(e.get("home", ""))),
                 # Optional: the addresses this ego signs in with, so a device
                 # setting it up knows which account belongs in it.
                 "accounts": merge_accounts([a for a in e.get("accounts", [])
@@ -3076,6 +3161,7 @@ def repo_state():
         state[slug] = {
             "name": name,
             "color": ego_color(slug) if here else d.get("color"),
+            "home": egos[slug]["home"] if here else d.get("home", []),
             # Kept from the file and added to from the browser, never dropped
             # because this device is signed out: removing one is `omaego account
             # remove`, on purpose.
@@ -3101,6 +3187,8 @@ def render_egos(state):
         out += ["[[ego]]", f"slug = {q(slug)}", f"name = {q(e['name'])}"]
         if e.get("color"):
             out.append(f"color = {q(e['color'])}")
+        if e.get("home"):
+            out.append("home = [" + ", ".join(str(w) for w in e["home"]) + "]")
         if e.get("accounts"):
             out.append(f"accounts = {q(e['accounts'])}")   # and a JSON array a TOML one
         out.append("")
@@ -3372,6 +3460,12 @@ def apply_repo(prune=False):
             done.append(f"renamed ego {e['name']}")
         if e.get("color") and ego_color(slug) != e["color"]:
             (d / ".ego-color").write_text(e["color"] + "\n")
+        # Only a home the file actually names is applied, as with colours: an
+        # ego it says nothing about keeps what this machine set.
+        if e.get("home") and read_home(d) != e["home"]:
+            set_home_spaces(slug, e["home"])
+            done.append(f"{e['name']} is now the ego for space "
+                        + ", ".join(str(w) for w in e["home"]))
     egos = profiles()
     for slug, apps in installed_apps().items():
         if slug not in decl or slug not in egos:
@@ -4459,6 +4553,7 @@ def egos_diff(old_text, new_text):
             out[e["slug"]] = {
                 "name": e.get("name") or e["slug"],
                 "color": (e.get("color") or "").lstrip("#"),
+                "home": parse_spaces(str(e.get("home", ""))),
                 "accounts": [a for a in e.get("accounts", []) if isinstance(a, str)],
                 "apps": {a["url"]: a.get("name") or a["url"]
                          for a in e.get("app", []) if a.get("url")},
@@ -4505,6 +4600,10 @@ def egos_diff(old_text, new_text):
             lines.append(f"{who}: {seen} account{'s' if seen != 1 else ''} more")
         if b["color"] and a["color"] != b["color"]:
             lines.append(f"{who}: colour #{b['color']}")
+        if a["home"] != b["home"]:
+            lines.append(f"{who}: " + ("the ego for space "
+                                       + ", ".join(str(w) for w in b["home"])
+                                       if b["home"] else "no home space"))
     for slug, a in was.items():
         if slug not in now:
             lines.append(f"{a['name']}: ego no longer declared")
@@ -5253,6 +5352,10 @@ opens on the workspace you are on - never by switching desktops.
   omaego default [slug]  show/set the FALLBACK ego: the one that owns the plain
                          browser entry and web apps. Not an "active" ego -
                          there is no such thing; the workspace is the unit.
+  omaego home            which desktop belongs to which ego: what a link or
+                         Super+Shift+B opens there before any browser is up.
+                         Never moves anything between desktops.
+  omaego home <ego> <space>... | here | none
   omaego close <ego>     close that ego's windows on this workspace
   omaego space [--json]  which ego owns the current workspace
   omaego here [--json]   browser and web-app windows on the current workspace
@@ -5487,6 +5590,62 @@ def main(argv):
         DEFAULT_MARK.write_text(argv[1] + "\n")
         write_desktop_entries()
         print(f"default profile -> {argv[1]}")
+        return 0
+
+    if cmd == "home":
+        # Which desktop is for which ego. Nothing here moves a window or
+        # switches a desktop: it only decides what a link or Super+Shift+B
+        # opens on a desktop that has no browser of its own up yet.
+        egos = profiles()
+        key = ego_sort_key()
+        order = sorted(egos.values(), key=key)
+
+        def find(word):
+            w = (word or "").lower()
+            return next((t for t in order if w in (t["slug"], t["name"].lower())), None)
+
+        if len(argv) < 2:
+            if want_json:
+                print(json.dumps({t["slug"]: t["home"] for t in order}))
+                return 0
+            wide = max((len(t["name"]) for t in order), default=0)
+            for t in order:
+                print(f"  {t['name']:<{wide}}  "
+                      + ("space " + ", ".join(str(w) for w in t["home"])
+                         if t["home"] else "-"))
+            if not any(t["home"] for t in order):
+                print("\nNo desktop belongs to an ego yet. On the desktop you want:"
+                      "\n  omaego home <ego> here")
+            return 0
+        t = find(argv[1])
+        if t is None:
+            print(f"unknown ego {argv[1]!r} (see: omaego list)", file=sys.stderr)
+            return 1
+        if len(argv) < 3:
+            if want_json:
+                print(json.dumps(t["home"]))
+            else:
+                print(" ".join(str(w) for w in t["home"]))
+            return 0
+        words = argv[2:]
+        if words == ["none"]:
+            spaces = []
+        elif words == ["here"]:
+            ws = current_workspace()
+            if not isinstance(ws, int) or ws < 1:
+                print("this is not a numbered desktop", file=sys.stderr)
+                return 1
+            spaces = [ws]
+        else:
+            spaces = parse_spaces(" ".join(words))
+            if not spaces:
+                print(f"usage: omaego home {t['slug']} <space>... | here | none",
+                      file=sys.stderr)
+                return 2
+        set_home_spaces(t["slug"], spaces)
+        print(f"{t['name']}: "
+              + ("space " + ", ".join(str(w) for w in spaces) if spaces
+                 else "no home space"))
         return 0
 
     if cmd == "account":
@@ -6739,6 +6898,7 @@ def main(argv):
             "egos": [{"slug": t["slug"], "name": t["name"], "class": t["wm_class"],
                       "color": "#" + ego_color(t["slug"]),
                       "default": t["slug"] == dflt,
+                      "home": t["home"],
                       "browser": t["engine"]["short"],
                       "accounts": merge_accounts(declared.get(t["slug"], {}).get("accounts"),
                                                  browser_accounts(t)),
@@ -6792,16 +6952,21 @@ def main(argv):
                 has_browser.add(name)
         state = ("empty" if not egos else
                  "single" if len(egos) == 1 else "mixed")
-        out = {"workspace": current_workspace(), "state": state, "egos": egos,
+        ws = current_workspace()
+        home = home_ego(by_class, ws)
+        out = {"workspace": ws, "state": state, "egos": egos,
                "withBrowser": sorted(has_browser),
+               "home": home["name"] if home else None,
                "fallback": (profiles().get(default_slug() or "") or {}).get("name")}
+        whose = f" (this desktop is {home['name']}'s)" if home else ""
         if want_json:
             print(json.dumps(out))
         elif state == "empty":
-            print(f"workspace {out['workspace']}: no ego here "
-                  f"(a link would ask; fallback is {out['fallback']})")
+            print(f"workspace {ws}: no ego here"
+                  + (f" — a link opens {home['name']}, whose desktop this is" if home
+                     else f" (a link would ask; fallback is {out['fallback']})"))
         else:
-            print(f"workspace {out['workspace']}: {', '.join(egos)}"
+            print(f"workspace {ws}: {', '.join(egos)}{whose}"
                   + ("" if has_browser else "  (web app only - a link opens a new window)"))
         return 0
 

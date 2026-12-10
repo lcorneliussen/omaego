@@ -24,6 +24,26 @@ for a in "$@"; do
     *) ARGS+=("$a") ;;
   esac
 done
+# Nothing to open and no ego named: this is Super+Shift+B, which omarchy
+# routes through the default browser's Exec= - ours. Which ego that should be
+# is the same question a link asks, and omaego is where it is answered: focus
+# the browser already on this desktop, else start the ego whose desktop this
+# is, else ask. The fallback ego, one ego for the whole machine, is what this
+# used to do and is a poor answer on a desktop that belongs to another ego.
+HAS_URL=false
+for a in "${ARGS[@]}"; do
+  case $a in
+    --app=*|*://*) HAS_URL=true ;;
+    --incognito|--private|--private-window|--inprivate) ;;
+    *) HAS_URL=true ;;      # --help and friends: leave them to the browser
+  esac
+done
+if [ -z "$SLUG" ] && [ "$HAS_URL" = false ]; then
+  OMAEGO="$(dirname "$(readlink -f "$0")")/omaego"
+  [ -x "$OMAEGO" ] || OMAEGO=$(command -v omaego)
+  [ -n "$OMAEGO" ] && exec "$OMAEGO" "${ARGS[@]}"
+fi
+
 [ -z "$SLUG" ] && SLUG=$(cat "$ROOT/.default" 2>/dev/null)
 
 # A web app often starts an ego at login, where the launching context can lack

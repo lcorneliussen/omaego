@@ -44,7 +44,8 @@ for [Omarchy](https://omarchy.org) and Hyprland.
 Click a link outside the browser: in a terminal, an editor, a PDF. If it names an
 account (a SharePoint tenant, an Atlassian site, an Azure DevOps organisation),
 omaego asks which ego it belongs to and offers to remember the answer. Every
-other link opens in the ego of the workspace you clicked it from.
+other link opens in the ego of the workspace you clicked it from — or, on a
+workspace you have given to an ego, in that one.
 
 ![A SharePoint link: omaego asks which ego owns it, remembers the answer, and opens it as a tab in the Acme window](docs/media/route.gif)
 
@@ -103,6 +104,7 @@ The rest of this README is the reference.
 ```
 omaego list                     # the egos you have
 omaego space                    # which ego owns this workspace
+omaego home acme here           # this workspace is Acme's
 omaego add "Acme"               # a new ego (or: omaego new, or the bar panel)
 omaego <url>                    # what the desktop entry calls
 ```
@@ -123,6 +125,7 @@ they were clicked from.
 | **pill** | the tint behind an ego's name in the bar when it owns the focused window |
 | **badge** | the ego-coloured disc stamped bottom right on a web app's icon |
 | **fallback ego** | the one that owns plain "Google Chrome" and web apps launched without an ego. Not an "active" ego — there is no such thing |
+| **home desktop** | a workspace you have given to an ego (`omaego home acme here`, or the ego card). It says *whose space this is*, and is never somewhere links are sent: nothing omaego does switches workspace |
 
 ## Setting up an ego
 
@@ -167,14 +170,28 @@ omaego import google-chrome "Acme"   # copies it out; the original stays as a ro
    Enter accepts "Always open … in Acme" and writes the rule; "Just this once"
    does not. The service list is built in; add suffixes of your own, one per
    line, to `~/.config/omaego/account-hosts`. `OMAEGO_NO_ASK=1` turns it off.
-3. **A browser window of some ego already on this workspace** → reuse it,
+3. **The browser window you clicked the link in** → the same ego, as a tab.
+   Following a link never changes who you are.
+4. **The ego whose home this workspace is** (`omaego home acme here`) → a new
+   window of that ego, on this workspace. Ahead of step 5 on purpose: a home
+   desktop is a decision, an open window is only where something was left.
+5. **A browser window of some ego already on this workspace** → reuse it,
    as a tab. If the workspace holds several egos, the one whose window comes
    **first in the tiling** wins — no prompt.
-4. **Otherwise** → ask, with a picker of your egos.
+6. **Otherwise** → ask, with a picker of your egos, this workspace's own ego
+   first.
 
-A web-app window (Teams, Outlook, Chat) counts for step 3 as a *hint* about
+Whatever the answer, the link opens **here**: on the workspace it was clicked
+on. A new window that Chrome drags to another workspace — it raises its own
+last-used window before opening a new one — is moved back.
+
+A web-app window (Teams, Outlook, Chat) counts for step 5 as a *hint* about
 which ego is here, but never receives the link: Chrome cannot put a tab in an
 `--app` window and silently opens a whole new browser window instead.
+
+**Super+Shift+B** asks the same question without a URL: it focuses the browser
+already on this workspace, else starts the one whose home it is, else asks. Only
+when nothing answers does the fallback ego get it.
 
 ```toml
 [[rule]]
@@ -324,7 +341,7 @@ a wrapper script.
 ## Learning routes from use
 
 Every routed link is recorded with which ego took it and why (`rule`,
-`workspace`, `picked`). `omaego learn` reads that back and proposes rules for
+`focused`, `home`, `workspace`, `picked`). `omaego learn` reads that back and proposes rules for
 hosts that consistently went to one ego:
 
 ```
