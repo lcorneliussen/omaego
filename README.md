@@ -294,7 +294,10 @@ omaego app remove work outlook            # by name or key; none given: pick one
 
 Each app becomes its own window, signed into that ego, with a real icon. The
 launcher name is `{app} {ego}` by default (`OMAEGO_APP_NAME` to change it), so
-typing "teams" in the launcher finds every tenant's Teams at once.
+typing "teams" in the launcher finds every tenant's Teams at once. The ego is
+appended for you — the panel's form shows the whole name as you type it — and a
+name that already carries the ego is left as it is, so "Acme Wiki" never
+becomes "Acme Wiki Acme".
 
 Icons are normalised on the way in: sites serve JPEGs under a `.png` name and
 64px favicons into the 256px directory, both of which look wrong on a dark bar.

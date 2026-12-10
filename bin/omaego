@@ -2261,6 +2261,17 @@ Categories=Network;WebBrowser;
 ICON_DIR = Path.home() / ".local/share/icons/hicolor/256x256/apps"
 APP_NAME_TEMPLATE = os.environ.get("OMAEGO_APP_NAME", "{app} {ego}")
 
+
+def app_display_name(name, ego_name, tpl=None):
+    """A web app's launcher name: the ego's, appended to the app's.
+
+    Unless the name already carries it - "Acme Mail" stays as typed rather
+    than becoming "Acme Mail Acme". An explicit --name-template is
+    always obeyed: whoever passes one means it."""
+    if tpl is None and re.search(rf"\b{re.escape(ego_name)}\b", name, re.I):
+        return name
+    return (tpl or APP_NAME_TEMPLATE).format(app=name, ego=ego_name)
+
 _G = "https://www.gstatic.com/images/branding/product/2x/{}_2020q4_512dp.png"
 
 # Catalogue icons come from the dashboard-icons set: square, transparent PNGs
@@ -3123,7 +3134,7 @@ def apply_repo(prune=False):
                     remove_app(a)
                     done.append(f"removed {a['name']}")
                 continue
-            full = APP_NAME_TEMPLATE.format(app=want["name"], ego=egos[slug]["name"])
+            full = app_display_name(want["name"], egos[slug]["name"])
             if a["name"] != full:
                 rename_app(a, full)
                 a = next(x for x in installed_apps()[slug] if x["url"] == a["url"])
@@ -4077,7 +4088,7 @@ def write_remote_entries():
     for slug, r in declared_remotes():
         if slug not in egos:
             continue
-        name = APP_NAME_TEMPLATE.format(app=r["name"], ego=egos[slug]["name"])
+        name = app_display_name(r["name"], egos[slug]["name"])
         what = remote_what(r)
         icon_slug = remote_icon_slug(slug, r)
         base = remote_base_icon(r, me)
@@ -4504,7 +4515,6 @@ def app_add(slug, keys, name_tpl=None, url=None, display=None, want_rule=False,
 
     bin_webapp = os.environ.get("OMAEGO_WEBAPP",
                                 str(Path.home() / ".local/bin/omaego-webapp"))
-    tpl = name_tpl or APP_NAME_TEMPLATE
     ICON_DIR.mkdir(parents=True, exist_ok=True)
 
     items = []
@@ -4518,7 +4528,7 @@ def app_add(slug, keys, name_tpl=None, url=None, display=None, want_rule=False,
 
     have = installed_apps().get(slug, [])
     for app_name, app_url, domain, icon_url in items:
-        name = tpl.format(app=app_name, ego=ego["name"])
+        name = app_display_name(app_name, ego["name"], name_tpl)
         clash = next((a for a in have
                       if a["url"] == app_url or a["name"] == name), None)
         if clash:
@@ -5307,7 +5317,7 @@ def main(argv):
                 ego_name = profiles()[slug]["name"]
                 decl = next((a for a in pending_apps(slug)
                              if want.lower() in (a["name"].lower(),
-                                                 APP_NAME_TEMPLATE.format(app=a["name"], ego=ego_name).lower())), None)
+                                                 app_display_name(a["name"], ego_name).lower())), None)
                 if decl is None:
                     notify(f"no web app {want!r} in {ego_name}")
                     return 1
@@ -5344,9 +5354,8 @@ def main(argv):
             changed = []
             new = (flagval("--name") or "").strip()
             if new:
-                # The form edits the short name; the ego is always appended.
-                full = new if re.search(rf"\b{re.escape(ego_name)}\b", new, re.I) \
-                    else APP_NAME_TEMPLATE.format(app=new, ego=ego_name)
+                # The form edits the short name; the ego is appended.
+                full = app_display_name(new, ego_name)
                 if full != app["name"]:
                     if (DESKTOP_DIR / f"{full}.desktop").exists():
                         notify(f"{full} already exists")
@@ -5414,7 +5423,7 @@ def main(argv):
                     # Declared in egos.toml but never installed here.
                     decl = next((a for a in pending_apps(slug)
                                  if k.lower() in (a["name"].lower(), (a.get("key") or "").lower(),
-                                                  APP_NAME_TEMPLATE.format(app=a["name"], ego=ego_name).lower())), None)
+                                                  app_display_name(a["name"], ego_name).lower())), None)
                     if decl:
                         forget_declared(slug, decl["url"])
                         print(f"  forgotten  {decl['name']}")
@@ -6179,7 +6188,7 @@ def main(argv):
                       "focused": t["wm_class"] == focused_cls,
                       "apps": sorted(
                               [panel_app(a, t["name"]) for a in inst.get(t["slug"], [])]
-                              + [{"name": APP_NAME_TEMPLATE.format(app=a["name"], ego=t["name"]),
+                              + [{"name": app_display_name(a["name"], t["name"]),
                                   "short": a["name"], "url": a["url"], "pending": True,
                                   "iconPath": str(CONFIG_DIR / a["icon"]) if a.get("icon")
                                               and (CONFIG_DIR / a["icon"]).is_file() else "",
@@ -6197,6 +6206,8 @@ def main(argv):
                            if (r["profile"] or "").lower() not in names],
             "rules": rules,
             "sync": sync_status(),   # as of the last fetch, which this keeps fresh
+            # So the add-app form can show the launcher name as it is typed.
+            "appName": APP_NAME_TEMPLATE,
             # Egos in your repo that are not set up on this device.
             "available": [{"slug": k, "name": e["name"], "color": "#" + (e.get("color") or "7aa2f7"),
                            "accounts": e.get("accounts") or [],
