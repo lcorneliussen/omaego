@@ -191,7 +191,10 @@ which ego is here, but never receives the link: Chrome cannot put a tab in an
 
 **Super+Shift+B** asks the same question without a URL: it focuses the browser
 already on this workspace, else starts the one whose home it is, else asks. Only
-when nothing answers does the fallback ego get it.
+when nothing answers does the fallback ego get it. Pressed while that browser is
+*already the focused window* it has nothing left to do, so the second press is
+the one that means "a different ego": it asks, and picking the ego already in
+front opens a second window of it.
 
 ```toml
 [[rule]]

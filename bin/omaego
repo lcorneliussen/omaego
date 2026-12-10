@@ -1884,9 +1884,16 @@ def open_url(url=None, incognito=False):
             return
         why = "picked"
 
+    # A bare "open a browser" - Super+Shift+B - pressed while that browser is
+    # the focused window has nothing left to do: the window is already here and
+    # already in front. So the second press is the one that means "a different
+    # ego", and asks. Pressed with the browser merely open on this desktop and
+    # something else focused, it still only brings the browser up.
+    again = url is None and not incognito and source_class is not None
+
     # 3. A link clicked in a browser stays with that browser's ego, whatever
     # else this desktop is for: following a link should not change who you are.
-    if target is None and here:
+    if target is None and here and not again:
         focused = [cls for _, cls, foc in here if foc]
         if focused:
             target = by_class[focused[0]]
@@ -1895,20 +1902,21 @@ def open_url(url=None, incognito=False):
     # 4. Then whose desktop this is. Ahead of a window that merely happens to
     # be here: a home desktop is a decision, an open window is where something
     # was left.
-    if target is None and home is not None:
+    if target is None and home is not None and not again:
         target = home
         why = why or "home"
 
     # 5. Then any ego already on this desktop - the first in tiling order when
     # several are, rather than interrupting with a picker.
-    if target is None and here:
+    if target is None and here and not again:
         distinct = {cls for _, cls, _ in here}
         target = by_class[next(cls for _, cls, _ in here)
                           if len(distinct) > 1 else distinct.pop()]
         why = why or "workspace"
 
     # 6. Nothing here and no home: ask which ego to start on this desktop.
-    if target is None and by_class and (len(by_class) == 1 or not picker()):
+    if (target is None and by_class
+            and (len(by_class) == 1 or not picker())):
         # One place it could go, or no menu to ask with: open it rather than
         # drop it. The fallback ego if there is one, else the first there is.
         target = next((t for t in by_class.values()
@@ -1917,6 +1925,7 @@ def open_url(url=None, incognito=False):
         why = why or "only choice"
     if target is None:
         chosen = pick(ego_options(by_class, home=home and home["slug"]),
+                      "Open a browser as…" if url is None else
                       "No ego on this desktop — open link in…", width=560)
         if chosen is None:
             return
@@ -1946,7 +1955,7 @@ def open_url(url=None, incognito=False):
             before = {c.get("address") for c in hyprctl("clients") or []}
             launch(target, url, new_window=True)
             keep_window_here(target, ws, before)
-    elif addr:
+    elif addr and not (again and target["wm_class"] == source_class):
         focus(addr)          # plain "open browser" and one is already here
     else:
         before = {c.get("address") for c in hyprctl("clients") or []}
