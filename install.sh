@@ -2,8 +2,9 @@
 # Install omaego: link the binaries, migrate config, register as default
 # browser, and relink native messaging hosts into every ego.
 #
-# Idempotent. Anything it would overwrite that is not already one of our
-# symlinks is backed up to <file>.bak.<timestamp> first.
+# Idempotent. Anything it would overwrite that is not a symlink is backed up
+# to <file>.bak.<timestamp> first. Run from a checkout it installs a local
+# build; `omaego update` runs a release's copy of it the same way.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,7 +21,9 @@ link() { # link <target> <linkname>
   if [ -L "$name" ] && [ "$(readlink -f "$name")" = "$(readlink -f "$target")" ]; then
     say "ok      $name"; return
   fi
-  if [ -e "$name" ] || [ -L "$name" ]; then
+  if [ -L "$name" ]; then
+    rm "$name"   # our own link to another build (a release, a checkout): just repoint
+  elif [ -e "$name" ]; then
     mv "$name" "$name.bak.$STAMP"; say "backed up $name -> $name.bak.$STAMP"
   fi
   mkdir -p "$(dirname "$name")"
@@ -86,6 +89,11 @@ echo "agent skills:"
 # omaego-browse teaches agents to work in the user's signed-in egos; omaego
 # links it into each agent's skills folder that exists.
 "$REPO/bin/omaego" skill install
+
+echo "background:"
+# Syncs the egos when anything changed and installs new releases, so a machine
+# nobody sits at keeps up by itself.
+"$REPO/bin/omaego" service install | sed 's/^/  /' || say "could not start the omaego tick"
 
 if [ "${1:-}" = "--with-plugin" ]; then
   echo "bar widget:"

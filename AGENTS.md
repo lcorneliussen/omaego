@@ -75,6 +75,17 @@ for, `.git/info/private-names-allow` clears a false positive (one word a line,
 never committed), `.git/info/private-names` adds words of your own, and
 `--no-verify` is the way past it when you are sure.
 
+## Releasing
+
+Every machine updates itself from GitHub releases, hourly (`omaego tick`), so a
+release is how a fix reaches them - not a checkout pulled by hand. Release as
+soon as a change is verified to work: bump `VERSION` in `bin/omaego` and commit
+("Version X.Y.Z"), tag `vX.Y.Z` and push the tag, then update the PKGBUILD's
+`pkgver` and `sha256sums` for the tag's tarball and pin the README install chain
+to the version commit ("Release X.Y.Z: package the tag, pin the install chain
+to it"). Unverified work stays on master: a checkout runs it as
+`X.Y.Z-local.<stamp>`, which the next release replaces.
+
 ## Verifying changes
 
 Anything that opens walker, the panel or a window gets driven in an **omabox**

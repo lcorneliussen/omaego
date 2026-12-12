@@ -30,7 +30,9 @@ REPO_URL = "https://github.com/lcorneliussen/omaego"
 
 def vtuple(v):
     """'0.5.0' / 'v0.5.0' -> (0, 5, 0); () for anything that is not one."""
-    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", (v or "").strip())
+    # A local build (0.7.0-local.202612121130) counts as the release it was
+    # built on: any newer release replaces it.
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:-[\w.]+)?", (v or "").strip())
     return tuple(int(x) for x in m.groups()) if m else ()
 
 LOG = Path.home() / ".cache/omaego.log"
@@ -3351,10 +3353,9 @@ def install_checkout():
 
 
 def update_hint():
-    repo = install_checkout()
-    if repo:
-        return f"git -C {repo} fetch --tags && git -C {repo} checkout v<new>"
-    return "upgrade the omaego package"
+    if install_kind() == "package":
+        return "upgrade the omaego package"
+    return "omaego update"
 
 
 def latest_release(refresh=False):
@@ -3420,9 +3421,138 @@ def version_info(refresh=False):
     if update:
         why = (f"{best} is out" if best == latest else
                f"your egos were synced by omaego {best}")
-    return {"version": VERSION, "latest": latest, "synced": synced,
+    return {"version": build_version(), "latest": latest, "synced": synced,
             "update": best if update else "", "why": why,
             "hint": update_hint() if update else ""}
+
+
+def build_version():
+    """VERSION for a release; VERSION-local.<UTC stamp> for anything else - a
+    checkout past its tag, or with changes in it. A local build is never
+    mistaken for the release, and the next release replaces it."""
+    repo = install_checkout()
+    if not repo:
+        return VERSION
+    try:
+        d = subprocess.run(["git", "-C", str(repo), "describe", "--tags", "--dirty",
+                            "--match", "v*"], capture_output=True, text=True,
+                           timeout=5).stdout.strip()
+    except Exception:
+        d = ""
+    if d == f"v{VERSION}":
+        return VERSION
+    if d.endswith("-dirty"):
+        stamp = (repo / "bin" / "omaego").stat().st_mtime
+    else:
+        try:
+            stamp = int(subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%ct"],
+                                       capture_output=True, text=True, timeout=5).stdout)
+        except (ValueError, Exception):
+            stamp = time.time()
+    return f"{VERSION}-local.{time.strftime('%Y%m%d%H%M', time.gmtime(stamp))}"
+
+
+# ---- Updating itself, from GitHub releases ----------------------------------
+# A release is a tag on GitHub. `omaego update` (and the tick, hourly) installs
+# a newer one into ~/.local/share/omaego/releases/<version> and points the
+# binaries there by running that release's own install.sh. A local build from
+# a checkout is replaced the same way once a newer release is out; ./install.sh
+# in the checkout makes it the local build again. A packaged install (pacman)
+# is left to the package manager. OMAEGO_NO_AUTO_UPDATE=1 stops the tick from
+# updating; `omaego update` still does when asked.
+RELEASES = Path.home() / ".local/share/omaego/releases"
+KEEP_RELEASES = 3
+
+
+def install_kind():
+    """'checkout', 'release' (a tree from RELEASES) or 'package'."""
+    here = Path(os.path.realpath(__file__)).parent.parent
+    if (here / ".git").exists():
+        return "checkout"
+    return "release" if here.parent == RELEASES else "package"
+
+
+def _fetch_release(version):
+    """Download and unpack a release into RELEASES/<version>. Returns its path."""
+    import tarfile, tempfile, urllib.request
+    dest = RELEASES / version
+    if (dest / "bin" / "omaego").exists():
+        return dest
+    RELEASES.mkdir(parents=True, exist_ok=True)
+    url = f"{REPO_URL}/archive/refs/tags/v{version}.tar.gz"
+    with tempfile.TemporaryDirectory(dir=RELEASES) as tmp:
+        tgz = Path(tmp) / "src.tar.gz"
+        with urllib.request.urlopen(url, timeout=60) as r, open(tgz, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with tarfile.open(tgz) as t:
+            t.extractall(tmp, filter="data")
+        top = next(p for p in Path(tmp).iterdir() if p.is_dir())
+        out = subprocess.run([sys.executable, str(top / "bin" / "omaego"), "--version"],
+                             capture_output=True, text=True, timeout=30,
+                             env={**os.environ, "OMAEGO_NO_UPDATE_CHECK": "1"}).stdout
+        got = (out.splitlines() or [""])[0].split()
+        if got[-1:] != [version]:
+            raise RuntimeError(f"v{version} says it is {' '.join(got) or 'nothing'}")
+        top.rename(dest)
+    return dest
+
+
+def _activate_release(dest):
+    """Point this machine at a release: its install.sh on Linux; on a Mac,
+    which only runs omaego for `browse`, the binaries and the skill."""
+    log_f = CACHE / "update.log"
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with open(log_f, "a") as out:
+        if sys.platform == "darwin":
+            bin_dir = Path.home() / ".local/bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            for f in (dest / "bin").iterdir():
+                if f.is_file() and f.name.startswith("omaego"):
+                    link = bin_dir / f.name
+                    if link.is_symlink() or not link.exists():
+                        link.unlink(missing_ok=True)
+                        link.symlink_to(f)
+            r = subprocess.run([str(dest / "bin" / "omaego"), "skill", "install"],
+                               stdout=out, stderr=out)
+        else:
+            r = subprocess.run(["bash", str(dest / "install.sh")], stdout=out, stderr=out,
+                               env={**os.environ, "OMAEGO_UPDATING": "1"})
+            plugin = Path.home() / ".config/omarchy/plugins/io.github.lcorneliussen.omaego"
+            if (plugin / ".git").exists() and shutil.which("omarchy"):
+                subprocess.run(["omarchy", "plugin", "update", plugin.name, "--yes"],
+                               stdout=out, stderr=out, timeout=120)
+    return r.returncode == 0
+
+
+def _prune_releases(keep):
+    have = sorted((p for p in RELEASES.glob("*") if p.is_dir() and vtuple(p.name)),
+                  key=lambda p: vtuple(p.name), reverse=True)
+    for p in have[KEEP_RELEASES:]:
+        if p.resolve() != keep.resolve():
+            shutil.rmtree(p, ignore_errors=True)
+
+
+def self_update(auto=False):
+    """Install the newest release if it is newer than this one. Returns
+    (version, message); version is "" when nothing was installed."""
+    if auto and os.environ.get("OMAEGO_NO_AUTO_UPDATE") == "1":
+        return "", "auto-update is off (OMAEGO_NO_AUTO_UPDATE=1)"
+    kind = install_kind()
+    if kind == "package":
+        return "", "installed as a package: update it with your package manager"
+    latest = latest_release(refresh=True)
+    if not vtuple(latest) or vtuple(latest) <= vtuple(VERSION):
+        return "", f"omaego {build_version()} is up to date"
+    try:
+        dest = _fetch_release(latest)
+    except Exception as e:
+        return "", f"could not fetch {latest}: {e}"
+    if not _activate_release(dest):
+        return "", f"{latest} downloaded, but its install failed: see {CACHE / 'update.log'}"
+    _prune_releases(dest)
+    was = build_version()
+    notify(f"omaego updated to {latest} (was {was})")
+    return latest, f"updated to {latest} (was {was})"
 
 
 class ReadOnly(SystemExit):
@@ -4632,6 +4762,22 @@ GITATTRIBUTES = ("# omaego merges these as data, not as lines (`omaego merge-ego
                  "icons/*.png merge=omaego-icon\n")
 
 
+def ensure_repo_setup():
+    """https for a GitHub remote (when gh can authenticate it), and the merge
+    drivers below."""
+    if not (CONFIG_DIR / ".git").is_dir():
+        return
+    for remote in git("remote").stdout.split():
+        url = git("remote", "get-url", remote).stdout.strip()
+        m = re.fullmatch(r"(?:ssh://)?git@github\.com[:/](.+?)(?:\.git)?/?", url)
+        if m and shutil.which("gh") and subprocess.run(
+                ["gh", "auth", "token"], capture_output=True).returncode == 0:
+            git("remote", "set-url", remote, f"https://github.com/{m.group(1)}.git")
+            if not git("config", "--get", "credential.https://github.com.helper").stdout.strip():
+                subprocess.run(["gh", "auth", "setup-git"], capture_output=True)
+    ensure_merge_drivers()
+
+
 def ensure_merge_drivers():
     if not (CONFIG_DIR / ".git").is_dir():
         return
@@ -4719,9 +4865,17 @@ def merge_egos_files(base_p, ours_p, theirs_p):
 
 
 def git(*args, timeout=20):
+    # Never a prompt: not git's own, and not an ssh agent's either. BatchMode
+    # stops ssh asking, but an agent like 1Password asks for approval in a
+    # window of its own - every five minutes, from the panel's background
+    # fetch, on a machine nobody is sitting at. Without a terminal, ssh gets no
+    # agent at all; ensure_repo_setup() moves GitHub remotes to https anyway.
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if not sys.stdin.isatty():
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o IdentityAgent=none"
     try:
         return subprocess.run(["git", "-C", str(CONFIG_DIR), *args],
-                              capture_output=True, text=True, timeout=timeout)
+                              capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 124, "", "timed out")
 
@@ -5067,11 +5221,127 @@ def fetch_in_background():
         return
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.touch()
+    ensure_repo_setup()
+    # No agent: BatchMode does not stop 1Password asking in its own window.
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
-           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=10"}
+           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=10 -o IdentityAgent=none"}
     subprocess.Popen(["git", "-C", str(CONFIG_DIR), "fetch", "--quiet", remote],
                      env=env, start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---- The tick: sync and update without being asked --------------------------
+# A user timer (systemd here, launchd on a Mac) runs `omaego tick` every two
+# minutes: it syncs the egos when this machine or the remote has something new,
+# and installs a newer release at most hourly. It never prompts, so a machine
+# nobody sits at keeps up by itself; a conflict the merge cannot settle is
+# left for `omaego sync` by hand (or its agent), never retried in a loop.
+TICK_EVERY = 120
+UPDATE_CHECK_EVERY = 3600
+
+
+def tick():
+    stamp = CACHE / "last-update-check"
+    CACHE.mkdir(parents=True, exist_ok=True)
+    try:
+        due = time.time() - stamp.stat().st_mtime >= UPDATE_CHECK_EVERY
+    except OSError:
+        due = True
+    if due:
+        stamp.touch()
+        got, msg = self_update(auto=True)
+        if got:
+            log(f"tick: {msg}")
+            # The new release finishes this tick with its own code.
+            new = Path.home() / ".local/bin/omaego"
+            if new.exists():
+                os.execv(str(new), [str(new), "tick"])
+    if not (CONFIG_DIR / ".git").is_dir() or newer_synced():
+        return 0
+    if rebase_in_progress() or conflicted_files():
+        return 0   # waiting for a person: not retried every two minutes
+    ensure_repo_setup()
+    st = sync_status(fetch=True)
+    if st["state"] in ("clean", "norepo"):
+        return 0
+    me = str(Path(os.path.realpath(__file__)))
+    r = subprocess.run([me, "sync"], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=600)
+    log(f"tick: sync {st['state']}: {(r.stdout or r.stderr).strip()[:200]}")
+    return r.returncode
+
+
+UNIT = """[Unit]
+Description=omaego: sync egos and install new releases
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omaego tick
+"""
+TIMER = f"""[Unit]
+Description=omaego tick, every {TICK_EVERY // 60} minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec={TICK_EVERY}s
+RandomizedDelaySec=15s
+
+[Install]
+WantedBy=timers.target
+"""
+PLIST_ID = "io.github.lcorneliussen.omaego.tick"
+PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{id}</string>
+  <key>ProgramArguments</key><array><string>{bin}</string><string>tick</string></array>
+  <key>StartInterval</key><integer>{every}</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardErrorPath</key><string>{home}/Library/Logs/omaego-tick.log</string>
+</dict></plist>
+"""
+
+
+def service_install(remove=False):
+    """Install (or remove) the timer that runs `omaego tick`."""
+    home = Path.home()
+    if sys.platform == "darwin":
+        plist = home / "Library/LaunchAgents" / f"{PLIST_ID}.plist"
+        domain = f"gui/{os.getuid()}"
+        subprocess.run(["launchctl", "bootout", f"{domain}/{PLIST_ID}"], capture_output=True)
+        if remove:
+            plist.unlink(missing_ok=True)
+            print("removed the omaego tick")
+            return 0
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        plist.write_text(PLIST.format(id=PLIST_ID, bin=home / ".local/bin/omaego",
+                                      every=TICK_EVERY, home=home))
+        r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)],
+                           capture_output=True, text=True)
+    else:
+        d = home / ".config/systemd/user"
+        if remove:
+            subprocess.run(["systemctl", "--user", "disable", "--now", "omaego-tick.timer"],
+                           capture_output=True)
+            for f in ("omaego-tick.service", "omaego-tick.timer"):
+                (d / f).unlink(missing_ok=True)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+            print("removed the omaego tick")
+            return 0
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "omaego-tick.service").write_text(UNIT)
+        (d / "omaego-tick.timer").write_text(TIMER)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        r = subprocess.run(["systemctl", "--user", "enable", "--now", "omaego-tick.timer"],
+                           capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"could not start the tick: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
+        return 1
+    print(f"ok      omaego tick every {TICK_EVERY // 60} minutes (sync, hourly update check)")
+    return 0
 
 
 HISTORY_DAYS = 90
@@ -5534,6 +5804,10 @@ opens on the workspace you are on - never by switching desktops.
                          egos, web apps) in sync with your private remote: pull,
                          and hand commits and merges to the default agent
   omaego sync --status [--fetch] [--json]   drift between repo and machine
+  omaego update          install the newest release from GitHub (a local build
+                         from a checkout is replaced once a newer one is out)
+  omaego service [remove]  the timer that runs `omaego tick` every 2 minutes:
+                         sync when anything changed, update hourly
   omaego sync --export   write this machine's state into egos.toml and icons/,
                          without pulling, committing or asking an agent
   omaego apply [--prune] make this machine match egos.toml
@@ -5606,7 +5880,7 @@ Rules: ~/.config/omaego/rules.toml
 # Read-only queries the bar widget polls several times a minute. Logging them
 # would churn the routing history out of the log's size cap within the hour.
 QUIET = {"space", "here", "list", "default", "engine", "panel", "highlight", "version", "browse",
-         "merge-egos",
+         "merge-egos", "tick",
          "--help", "-h"}
 # The same, for what the panel starts by itself.
 QUIET_PAIRS = {("remote", "warm")}
@@ -5667,12 +5941,24 @@ def main(argv):
                     else "someone else's" if f.exists() else "not installed"))
         return 0
 
+    if cmd == "update":
+        got, msg = self_update()
+        print(msg, file=sys.stdout if got or "up to date" in msg else sys.stderr)
+        return 0 if got or "up to date" in msg else 1
+
+    if cmd == "tick":
+        return tick()
+
+    if cmd == "service":
+        sub = (sys.argv[2:3] or ["install"])[0]
+        return service_install(remove=sub == "remove")
+
     if cmd == "version":
         v = version_info(refresh="--refresh" in sys.argv[1:] or "--check" in sys.argv[1:])
         if want_json:
             print(json.dumps(v))
             return 0
-        print(f"omaego {VERSION}")
+        print(f"omaego {v['version']}")
         if v["update"]:
             print(f"  update: {v['update']} ({v['why']})")
             print(f"  {v['hint'].replace('<new>', v['update'])}")
@@ -6931,7 +7217,7 @@ def main(argv):
 
     if cmd == "sync":
         raw = sys.argv[1:]
-        ensure_merge_drivers()
+        ensure_repo_setup()
         if "--status" in raw:
             st = sync_status(fetch="--fetch" in raw)
             if want_json:
@@ -6962,7 +7248,7 @@ def main(argv):
         if "--setup" in raw and not url:
             # From the panel: ask where the private repo lives.
             url = (prompt_text("Your private git repo for egos and rules, "
-                               "e.g. git@github.com:you/myomaego.git") or "").strip()
+                               "e.g. https://github.com/you/myomaego.git") or "").strip()
             if not url:
                 return 0
         # One sync at a time: a second click on the bar's mark while the first

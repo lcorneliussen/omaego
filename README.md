@@ -274,11 +274,19 @@ To run from a checkout instead, `./install.sh` symlinks `bin/` into
 ### Versions and updates
 
 `omaego version` says which release you run; the panel shows it under Sync.
-Once a day omaego asks GitHub for the newest release tag (`git ls-remote`, tag
-names only - nothing about your machine), and the panel says when a newer one
-is out. `OMAEGO_NO_UPDATE_CHECK=1` turns that off. A checkout updates with
-`git fetch --tags && git checkout v<version>`; the binaries are symlinks into
-it, so nothing else is needed.
+A release is a tag on GitHub. Anything else - a checkout past its tag, or with
+changes in it - is a local build and says so: `0.8.0-local.202612121130`.
+
+omaego updates itself. Hourly, the background tick asks GitHub for the newest
+release tag (`git ls-remote`, tag names only - nothing about your machine),
+downloads a newer one into `~/.local/share/omaego/releases/<version>` and runs
+that release's `install.sh`, which points the binaries there; the bar widget
+is updated with it. A local build counts as the release it was built on, so
+the next release replaces it too; `./install.sh` in the checkout makes it the
+local build again. `omaego update` does the same at once.
+`OMAEGO_NO_AUTO_UPDATE=1` stops the tick from updating, and
+`OMAEGO_NO_UPDATE_CHECK=1` stops asking GitHub at all. A packaged install is
+left to the package manager.
 
 Idempotent, and backs up anything it replaces. It links `bin/` into
 `~/.local/bin`, migrates `~/.config/urlrouter/rules.toml` if present, installs
@@ -395,7 +403,7 @@ share the same egos, rules and web apps. Click **Keep your egos and rules in a
 private repo…** at the bottom of the panel, or:
 
 ```bash
-omaego sync --remote git@github.com:you/myomaego.git
+omaego sync --remote https://github.com/you/myomaego.git
 ```
 
 What is synced: `rules.toml`, `account-hosts`, and `egos.toml` (each ego's name
@@ -433,15 +441,24 @@ Its web apps are not installed up front. They show **blurred** on its card, and
 the first click installs one, with its icon from the repo, and opens it.
 Removing a blurred app drops it from the repo.
 
-Nothing is written to the repo behind your back. When this device and the repo
-differ, a sync mark appears in the bar next to the ego names: `↑2` for changes
-here, `↓1` for changes from another device (fetched in the background every
-few minutes, never with a password prompt), or both. Clicking it syncs. The
-panel's **Sync** row says the same in words ("2 changes here", "1 change to
-pull").
-Clicking it, or running `omaego sync`, does this:
+Syncing runs by itself. `install.sh` sets up a user timer (systemd, or launchd
+on a Mac) that runs `omaego tick` every two minutes: when this device or the
+remote has something new, it syncs; otherwise it does nothing. `omaego service
+remove` turns it off. Nothing in it ever prompts: git gets no password prompt
+and, without a terminal, ssh gets no agent - so 1Password is never asked from
+the background. A GitHub remote over ssh is moved to https when `gh` is signed
+in, and fetched with gh's credentials.
 
-1. It writes this device's egos and apps into `egos.toml` and `icons/`.
+Until the next tick, the bar shows the difference next to the ego names: `↑2`
+for changes here, `↓1` for changes from another device, or both. Clicking it
+syncs at once. The panel's **Sync** row says the same in words ("2 changes
+here", "1 change to pull").
+A sync, from the tick, a click or `omaego sync`, does this:
+
+1. It writes what this device changed into `egos.toml` and `icons/`. A change
+   is measured against the file as this device last applied it, so a change
+   another device made, and this one has not applied yet, is never mistaken
+   for an edit here and undone.
 2. It commits what changed, with a message read off the diff itself - "Acme:
    add Teams; route https://github.com/acme/* -> Acme", and the whole list in
    the body. The same change always writes the same message.
@@ -453,9 +470,15 @@ Clicking it, or running `omaego sync`, does this:
    every sync, for ever. Then it checks: a sync that does not end `clean` says
    which file is still pending instead of claiming success.
 
-None of that needs judgement, so none of it asks anyone. **One thing does**:
-two devices that changed the same thing differently. git stops the rebase
-there, and that - only that - goes to the **default omarchy agent**, in a
+`egos.toml` is merged as data, not as lines: ego by ego, app by app, field by
+field. Two devices adding apps or remotes next to each other is no conflict,
+and a field both changed takes the newer change. Icons both added keep the
+one already in the repo.
+
+None of that needs judgement, so none of it asks anyone. **One thing can**:
+an edit git still cannot merge - `rules.toml`, say, which you write by hand.
+git stops the rebase there, and that - only that - goes to the **default
+omarchy agent**, in a
 terminal, with the rebase left where it stopped. It resolves, asks you when
 both sides are real, continues the rebase and runs `omaego sync` again for the
 deterministic rest. Until it is resolved, every sync hands the same conflict
@@ -469,9 +492,9 @@ or remote goes last until you move it.
 
 An app is the same app on every device when its ego and URL match. Renaming,
 re-icon-ing and removing it carry over. Removing an *ego* does not, because a
-sync never deletes browser data. After editing `egos.toml` by hand, run
-`omaego apply` before the next sync, or the sync writes the device's state back
-over your edit.
+sync never deletes browser data. An edit to `egos.toml` by hand stands: the
+next sync applies it here and pushes it, because this device did not change
+those fields itself. `omaego apply` applies it at once.
 
 ```bash
 omaego sync --status [--fetch]   # drift, read-only: clean, local, behind, diverged
@@ -486,8 +509,6 @@ still pulls and applies your egos, but writes nothing back - no export, no
 commit, no edit of the file - since it may not know fields the newer one
 added and would drop them. The panel says so, and the next sync after you
 update goes through as usual.
-
-Syncing on a timer comes later. For now it happens when you click.
 
 ## Sessions and gateways on your machines
 
