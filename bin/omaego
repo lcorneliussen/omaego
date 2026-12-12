@@ -12,6 +12,7 @@ Design notes (learned the hard way):
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3107,6 +3108,11 @@ def load_declared():
         log(f"egos.toml: {e}")
         notify(f"egos.toml: {e}")
         return {}
+    return parse_declared(data)
+
+
+def parse_declared(data):
+    """A parsed egos.toml (dict) as slug -> {name, color, home, accounts, apps, remotes}."""
     out = {}
     for e in data.get("ego", []):
         if e.get("slug"):
@@ -3151,9 +3157,66 @@ def local_icon(app):
     return None
 
 
+# ---- The base: what this machine last agreed with the repo on --------------
+# A sync used to take every difference between this machine and egos.toml for
+# an edit made here. A machine that had not applied another one's change yet -
+# a pull that stopped halfway, a rebase finished by hand - then exported its
+# old state as new, undoing that change; the other machine undid it back, and
+# the syncs went in circles. The base is egos.toml and its icons as they were
+# the last time this machine applied them. Only what differs from the base is
+# an edit made here; the rest is the file's to say.
+SYNC_BASE = CONFIG_DIR / ".git" / "omaego-base.json"
+
+
+def _blob(path):
+    """git's object id for a file, without a git process per icon."""
+    import hashlib
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def record_base():
+    """Remember egos.toml and its icons as this machine now has them applied."""
+    if not (CONFIG_DIR / ".git").is_dir() or not EGOS_FILE.exists():
+        return
+    icons = {f"icons/{f.name}": _blob(f)
+             for f in sorted((CONFIG_DIR / "icons").glob("*.png"))}
+    tmp = SYNC_BASE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"egos": EGOS_FILE.read_text(), "icons": icons}))
+    tmp.replace(SYNC_BASE)
+
+
+def load_base():
+    """(declared, {icon path: blob id}) as last applied here - or, on a machine
+    that has never recorded one, as HEAD has it: the commit it last synced.
+    (None, {}) without a repo."""
+    try:
+        b = json.loads(SYNC_BASE.read_text())
+        return parse_declared(tomllib.loads(b["egos"])), b.get("icons", {})
+    except Exception:
+        pass
+    if not (CONFIG_DIR / ".git").is_dir():
+        return None, {}
+    head = git("show", "HEAD:egos.toml")
+    if head.returncode != 0 or _toml(head.stdout) is None:
+        return None, {}
+    icons = {}
+    for line in git("ls-tree", "-r", "HEAD", "icons/").stdout.splitlines():
+        meta, _, path = line.partition("\t")
+        icons[path] = meta.split()[-1]
+    return parse_declared(_toml(head.stdout)), icons
+
+
 def repo_state():
     """What egos.toml should say: every ego and installed app on this machine,
     plus whatever the file declares that this machine has not installed yet.
+
+    Measured against the base: a value this machine has not changed since it
+    last applied the file is the file's, so a change made elsewhere and not
+    applied here yet is kept rather than undone.
 
     An app is the same app on every machine when its ego and URL match, so a
     rename here is a rename, not a second entry. Declared apps are kept until
@@ -3161,23 +3224,47 @@ def repo_state():
     that never opened one does not delete it for everyone.
     """
     decl, egos, inst = load_declared(), profiles(), installed_apps()
+    base, base_icons = load_base()
     state, icons = {}, {}
+
+    def mine(local, was, file):
+        # This machine's value only if it changed it since the base.
+        return file if base is not None and local == was and file is not None else local
+
     # The file's order is kept: it is the order of the cards, and yours to edit.
     key = ego_sort_key()
     names = {**{k: d["name"] for k, d in decl.items()}, **{k: e["name"] for k, e in egos.items()}}
     for slug in sorted(set(egos) | set(decl), key=lambda k: key((k, names[k]))):
         d = decl.get(slug, {})
+        b = (base or {}).get(slug)
         here = slug in egos
         name = egos[slug]["name"] if here else d["name"]
+        color = ego_color(slug) if here else d.get("color")
+        home = egos[slug]["home"] if here else d.get("home", [])
+        if here and b and d:
+            name = mine(name, b["name"], d["name"])
+            color = mine(color, b["color"], d.get("color"))
+            home = mine(home, b["home"], d.get("home"))
+        decl_apps = {a["url"]: a for a in d.get("apps", [])}
+        base_apps = {a["url"]: a for a in b["apps"]} if b else {}
         apps = {}
         for a in inst.get(slug, []) if here else []:
+            da, ba = decl_apps.get(a["url"]), base_apps.get(a["url"])
+            if ba and not da and d:
+                continue   # removed from the file since: the next apply removes it here
             entry = {"name": short_name(a["name"], name), "url": a["url"]}
+            if da and ba:
+                entry["name"] = mine(entry["name"], ba["name"], da["name"])
             if a.get("key"):
                 entry["key"] = a["key"]
             src = local_icon(a)
             if src:
-                entry["icon"] = f"icons/{a['icon']}.png"
-                icons[entry["icon"]] = src
+                path = f"icons/{a['icon']}.png"
+                if da and da.get("icon") and _blob(src) == base_icons.get(path):
+                    entry["icon"] = da["icon"]   # not changed here: the file's icon stands
+                else:
+                    entry["icon"] = path
+                    icons[path] = src
             apps[a["url"]] = entry
         for a in d.get("apps", []):
             if a["url"] not in apps:
@@ -3187,8 +3274,8 @@ def repo_state():
         rank = {a["url"]: i for i, a in enumerate(d.get("apps", []))}
         state[slug] = {
             "name": name,
-            "color": ego_color(slug) if here else d.get("color"),
-            "home": egos[slug]["home"] if here else d.get("home", []),
+            "color": color,
+            "home": home,
             # Kept from the file and added to from the browser, never dropped
             # because this device is signed out: removing one is `omaego account
             # remove`, on purpose.
@@ -3521,6 +3608,9 @@ def apply_repo(prune=False):
     subprocess.run(["gtk-update-icon-cache",
                     str(Path.home() / ".local/share/icons/hicolor")],
                    capture_output=True)
+    # Now this machine and the file agree: that is the base the next export
+    # measures this machine's own edits against.
+    record_base()
     return done
 
 
@@ -4528,6 +4618,106 @@ def ensure_gitignore():
         f.write_text(have + ("" if not have or have.endswith("\n") else "\n") + GITIGNORE)
 
 
+# ---- Merging egos.toml as egos, not as lines --------------------------------
+# git merges text: two machines that each pinned a remote to the same ego wrote
+# two blocks next to each other, and that was a conflict. egos.toml is data, so
+# omaego merges it as data - ego by ego, app by app, field by field, against
+# the common ancestor. A field both sides changed differently takes the change
+# being replayed (on a sync's rebase: this machine's, the newer one). Icons two
+# machines both added keep the one already in the repo; the apply after the
+# merge installs it here. The drivers live in .git/config, set by each omaego
+# that has them; a machine without them merges text as before.
+GITATTRIBUTES = ("# omaego merges these as data, not as lines (`omaego merge-egos`)\n"
+                 "egos.toml merge=omaego-egos\n"
+                 "icons/*.png merge=omaego-icon\n")
+
+
+def ensure_merge_drivers():
+    if not (CONFIG_DIR / ".git").is_dir():
+        return
+    f = CONFIG_DIR / ".gitattributes"
+    if not f.exists() or "merge=omaego-egos" not in f.read_text():
+        have = f.read_text() if f.exists() else ""
+        f.write_text(have + ("" if not have or have.endswith("\n") else "\n") + GITATTRIBUTES)
+    me = shlex.quote(str(Path(sys.argv[0]).resolve()))
+    want = {"merge.omaego-egos.name": "omaego: egos.toml as data",
+            "merge.omaego-egos.driver": f"{me} merge-egos %O %A %B",
+            "merge.omaego-icon.name": "omaego: keep the icon already in the repo",
+            "merge.omaego-icon.driver": "true"}
+    for k, v in want.items():
+        if git("config", "--get", k).stdout.strip() != v:
+            git("config", k, v)
+
+
+def _merge_value(base, ours, theirs):
+    if ours == theirs or theirs == base:
+        return ours
+    return theirs   # changed only there, or on both sides: the replayed change
+
+
+def _merge_dict(base, ours, theirs):
+    out = {}
+    for k in list(ours) + [k for k in theirs if k not in ours]:
+        v = _merge_value(base.get(k), ours.get(k), theirs.get(k))
+        if v not in (None, "", []):
+            out[k] = v
+    return out
+
+
+def _merge_keyed(base, ours, theirs, key, item=_merge_dict):
+    """Lists of things with an identity: added on either side is added, removed
+    on one side and untouched on the other is removed, on both is merged."""
+    b = {key(x): x for x in base}
+    o = {key(x): x for x in ours}
+    t = {key(x): x for x in theirs}
+    out = []
+    for k in list(o) + [k for k in t if k not in o]:
+        if k in o and k in t:
+            out.append(item(b.get(k, {}), o[k], t[k]))
+        elif k in o:
+            if k not in b or o[k] != b[k]:
+                out.append(o[k])   # added here, or changed here while removed there
+        elif k not in b or t[k] != b[k]:
+            out.append(t[k])
+    return out
+
+
+def merge_egos(base, ours, theirs):
+    """Three parsed egos.toml (parse_declared) -> the merged state."""
+    def ego(b, o, t):
+        e = {f: _merge_value(b.get(f), o.get(f), t.get(f)) for f in ("name", "color", "home")}
+        e["accounts"] = merge_accounts(_merge_keyed(
+            b.get("accounts", []), o.get("accounts", []), t.get("accounts", []),
+            account_key, item=lambda _b, x, _t: x))
+        e["apps"] = _merge_keyed(b.get("apps", []), o.get("apps", []),
+                                 t.get("apps", []), lambda a: a["url"])
+        e["remotes"] = _merge_keyed(b.get("remotes", []), o.get("remotes", []),
+                                    t.get("remotes", []), remote_id)
+        return e
+    # Egos are never removed by a merge: a missing one was not set up there.
+    out = {}
+    for slug in list(ours) + [s for s in theirs if s not in ours]:
+        if slug in ours and slug in theirs:
+            out[slug] = ego(base.get(slug, {}), ours[slug], theirs[slug])
+        else:
+            out[slug] = ours.get(slug) or theirs[slug]
+    return out
+
+
+def merge_egos_files(base_p, ours_p, theirs_p):
+    """git's merge driver: merge into ours_p, exit 0 on success. Anything this
+    omaego cannot read - a newer one's fields, a broken file - is left to git."""
+    texts = [Path(p).read_text() if Path(p).exists() else "" for p in (base_p, ours_p, theirs_p)]
+    parsed = [_toml(t) for t in texts]
+    if any(p is None for p in parsed):
+        return 1
+    if any(vtuple(p.get("omaego")) > vtuple(VERSION) for p in parsed):
+        return 1
+    merged = merge_egos(*(parse_declared(p) for p in parsed))
+    Path(ours_p).write_text(render_egos(merged))
+    return 0
+
+
 def git(*args, timeout=20):
     try:
         return subprocess.run(["git", "-C", str(CONFIG_DIR), *args],
@@ -5416,6 +5606,7 @@ Rules: ~/.config/omaego/rules.toml
 # Read-only queries the bar widget polls several times a minute. Logging them
 # would churn the routing history out of the log's size cap within the hour.
 QUIET = {"space", "here", "list", "default", "engine", "panel", "highlight", "version", "browse",
+         "merge-egos",
          "--help", "-h"}
 # The same, for what the panel starts by itself.
 QUIET_PAIRS = {("remote", "warm")}
@@ -5429,6 +5620,9 @@ def main(argv):
     # like a flag or a URL, and its own options.
     if argv[:1] == ["browse"]:
         return browse_main(argv[1:], "--json" in argv)
+    # git's merge driver for egos.toml (see ensure_merge_drivers): three files.
+    if argv[:1] == ["merge-egos"] and len(argv) == 4:
+        return merge_egos_files(*argv[1:])
 
     # Callers probe browsers with --help (omarchy-launch-browser greps it to
     # detect Firefox); never treat a flag as a URL.
@@ -6737,6 +6931,7 @@ def main(argv):
 
     if cmd == "sync":
         raw = sys.argv[1:]
+        ensure_merge_drivers()
         if "--status" in raw:
             st = sync_status(fetch="--fetch" in raw)
             if want_json:
