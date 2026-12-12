@@ -2239,7 +2239,9 @@ def skills_install(remove=False):
             if dest.is_symlink() and dest.resolve() == (src / n).resolve():
                 out.append(f"ok      {short}")
                 continue
-            if dest.exists() or dest.is_symlink():
+            if dest.is_symlink():
+                dest.unlink()   # a link to another build (release, checkout): repoint
+            elif dest.exists():
                 # Someone's own skill of that name, or an old copy: kept aside.
                 aside = dest.with_name(f"{n}.bak.{int(time.time())}")
                 dest.rename(aside)
@@ -5040,6 +5042,11 @@ def sync_message():
 
     lines = egos_diff(before("egos.toml"), nowtext("egos.toml"))
     lines += rules_diff(before("rules.toml"), nowtext("rules.toml"))
+    was, now = synced_version(before("egos.toml")), synced_version(nowtext("egos.toml"))
+    if was != now and now:
+        lines.append(f"written by omaego {now} from now on")
+    if ".gitattributes" in git("diff", "--cached", "--name-only").stdout.split():
+        lines.append("merge egos.toml as data")
     if not lines:
         # Icons on their own, or a file this omaego has no words for.
         files = [l.split("\t", 1)[-1] for l in
