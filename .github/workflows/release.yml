@@ -35,7 +35,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       OMAEGO_NO_UPDATE_CHECK: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: master
           fetch-depth: 0
@@ -86,7 +86,7 @@ jobs:
         run: |
           range="v$VER"; [ -n "$PREV" ] && range="$PREV..v$VER"
           git log --no-merges --format='- %s' "$range" \
-            | grep -v -E '^- (Version |Release )' >notes.md || true
+            | grep -v -E '^- (Version [0-9]|Release [0-9])' >notes.md || true
           gh release create "v$VER" --title "omaego $VER" --notes-file notes.md --verify-tag
 
       - name: Package it, pin the install chain, begin the next version
