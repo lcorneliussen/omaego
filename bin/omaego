@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 # "-local". Later modifiers (rc.N, edge.<rev>) slot in the same way. Stamped
 # into egos.toml, so a machine with an older omaego reads a synced repo but
 # does not write it.
-VERSION = "0.8.2-local"
+VERSION = "0.8.2"
 REPO_URL = "https://github.com/lcorneliussen/omaego"
 
 
