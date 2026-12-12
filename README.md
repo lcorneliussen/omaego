@@ -274,8 +274,9 @@ To run from a checkout instead, `./install.sh` symlinks `bin/` into
 ### Versions and updates
 
 `omaego version` says which release you run; the panel shows it under Sync.
-A release is a tag on GitHub. Anything else - a checkout past its tag, or with
-changes in it - is a local build and says so: `0.8.0-local.202612121130`.
+A release is a tag on GitHub, made by the release workflow from the version in
+the code. A checkout is a local build of the next release and says so, with
+its time: `0.8.2-local.202612121130`.
 
 omaego updates itself. Hourly, the background tick asks GitHub for the newest
 release tag (`git ls-remote`, tag names only - nothing about your machine),

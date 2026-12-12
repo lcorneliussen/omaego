@@ -21,19 +21,36 @@ import tomllib
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-# The release this file is. A release commit bumps it and is tagged v<VERSION>;
-# packaging/PKGBUILD's pkgver follows. Stamped into egos.toml by every write,
-# so a machine with an older omaego reads a synced repo but does not write it.
-VERSION = "0.8.1"
+# The version this file is. On master it is the next release, marked local
+# ("0.8.2-local"): a build from a checkout, which build_version() stamps with
+# its time. The release workflow (.github/workflows/release.yml) drops the
+# modifier, tags that commit v<VERSION>, then bumps master to the next
+# "-local". Later modifiers (rc.N, edge.<rev>) slot in the same way. Stamped
+# into egos.toml, so a machine with an older omaego reads a synced repo but
+# does not write it.
+VERSION = "0.8.2-local"
 REPO_URL = "https://github.com/lcorneliussen/omaego"
 
 
 def vtuple(v):
-    """'0.5.0' / 'v0.5.0' -> (0, 5, 0); () for anything that is not one."""
-    # A local build (0.7.0-local.202612121130) counts as the release it was
-    # built on: any newer release replaces it.
-    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:-[\w.]+)?", (v or "").strip())
-    return tuple(int(x) for x in m.groups()) if m else ()
+    """A version as a sortable key, semver's order: '0.8.2' and 'v0.8.2' alike,
+    and a pre-release below its release - 0.8.1 < 0.8.2-local.<stamp> <
+    0.8.2-rc.1 < 0.8.2. So a local build is replaced by the release it leads up
+    to, and never by an older one. () for anything that is not a version."""
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:-([\w.]+))?", (v or "").strip())
+    if not m:
+        return ()
+    core = tuple(int(x) for x in m.groups()[:3])
+    if not m.group(4):
+        return core + ((1,),)
+    return core + ((0,) + tuple((0, int(p), "") if p.isdigit() else (1, 0, p)
+                                for p in m.group(4).split(".")),)
+
+
+def is_local(v):
+    """A build from a checkout, not a release: it never locks other machines
+    out of writing, and is never offered as an update."""
+    return "-local" in (v or "")
 
 LOG = Path.home() / ".cache/omaego.log"
 ROUTES = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omaego/routes.jsonl"
@@ -3293,14 +3310,21 @@ def repo_state():
     return state, icons
 
 
-def render_egos(state):
+def stamp_version(*others):
+    """What egos.toml says wrote it: the newest omaego that has, this one
+    included - never lowered, so a local build and a release do not flip the
+    stamp back and forth."""
+    return max([VERSION, *(o for o in others if vtuple(o))], key=vtuple)
+
+
+def render_egos(state, stamp=None):
     q = lambda v: json.dumps(v, ensure_ascii=False)   # a JSON string is a TOML one
     out = ["# Every omaego ego and its web apps. Logins and cookies are not in here.",
            "# `omaego sync` writes it from this machine; after editing it by hand,",
            "# run `omaego apply` first, or the next sync writes your edit back.", "",
            "# The omaego that wrote it. An older one reads this file but will not",
            "# write it: update that machine first.",
-           f"omaego = {q(VERSION)}", ""]
+           f"omaego = {q(stamp or stamp_version(synced_version()))}", ""]
     for slug, e in state.items():
         out += ["[[ego]]", f"slug = {q(slug)}", f"name = {q(e['name'])}"]
         if e.get("color"):
@@ -3338,7 +3362,7 @@ def newer_synced(text=None):
     """The version egos.toml was written by, when that is newer than this
     omaego; else None."""
     v = synced_version(text)
-    return v if vtuple(v) > vtuple(VERSION) else None
+    return v if vtuple(v) > vtuple(VERSION) and not is_local(v) else None
 
 
 # --- version and updates -------------------------------------------------------
@@ -3377,7 +3401,8 @@ def latest_release(refresh=False):
         tags = [line.rsplit("refs/tags/", 1)[-1] for line in r.stdout.splitlines()]
     except Exception:
         tags = []
-    best = max((t for t in tags if vtuple(t)), key=vtuple, default="")
+    # Releases only: a pre-release tag is not offered to everyone.
+    best = max((t for t in tags if vtuple(t) and "-" not in t), key=vtuple, default="")
     latest = best.lstrip("v") if best else cached.get("latest", "")
     try:
         CACHE.mkdir(parents=True, exist_ok=True)
@@ -3417,7 +3442,8 @@ def version_info(refresh=False):
     newest release and the version a synced egos.toml was written by."""
     latest = latest_release(refresh)
     synced = synced_version()
-    best = max([VERSION, latest, synced], key=lambda v: vtuple(v) or (0,))
+    best = max([VERSION, latest] + ([synced] if not is_local(synced) else []),
+               key=lambda v: vtuple(v) or (0,))
     update = vtuple(best) > vtuple(VERSION)
     why = ""
     if update:
@@ -3429,29 +3455,22 @@ def version_info(refresh=False):
 
 
 def build_version():
-    """VERSION for a release; VERSION-local.<UTC stamp> for anything else - a
-    checkout past its tag, or with changes in it. A local build is never
-    mistaken for the release, and the next release replaces it."""
+    """VERSION, and for a local build its time: 0.8.2-local.202612121130 (UTC) -
+    the commit's, or the file's when the checkout has changes."""
+    if not is_local(VERSION):
+        return VERSION
     repo = install_checkout()
-    if not repo:
-        return VERSION
-    try:
-        d = subprocess.run(["git", "-C", str(repo), "describe", "--tags", "--dirty",
-                            "--match", "v*"], capture_output=True, text=True,
-                           timeout=5).stdout.strip()
-    except Exception:
-        d = ""
-    if d == f"v{VERSION}":
-        return VERSION
-    if d.endswith("-dirty"):
-        stamp = (repo / "bin" / "omaego").stat().st_mtime
-    else:
+    stamp = Path(os.path.realpath(__file__)).stat().st_mtime
+    if repo:
         try:
-            stamp = int(subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%ct"],
-                                       capture_output=True, text=True, timeout=5).stdout)
-        except (ValueError, Exception):
-            stamp = time.time()
-    return f"{VERSION}-local.{time.strftime('%Y%m%d%H%M', time.gmtime(stamp))}"
+            r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain",
+                                "--untracked-files=no"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and not r.stdout.strip():
+                stamp = int(subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%ct"],
+                                           capture_output=True, text=True, timeout=5).stdout)
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            pass
+    return f"{VERSION}.{time.strftime('%Y%m%d%H%M', time.gmtime(stamp))}"
 
 
 # ---- Updating itself, from GitHub releases ----------------------------------
@@ -4859,10 +4878,11 @@ def merge_egos_files(base_p, ours_p, theirs_p):
     parsed = [_toml(t) for t in texts]
     if any(p is None for p in parsed):
         return 1
-    if any(vtuple(p.get("omaego")) > vtuple(VERSION) for p in parsed):
+    stamps = [p.get("omaego") for p in parsed]
+    if any(vtuple(v) > vtuple(VERSION) and not is_local(v) for v in stamps):
         return 1
     merged = merge_egos(*(parse_declared(p) for p in parsed))
-    Path(ours_p).write_text(render_egos(merged))
+    Path(ours_p).write_text(render_egos(merged, stamp_version(*stamps)))
     return 0
 
 

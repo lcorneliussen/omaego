@@ -79,12 +79,16 @@ never committed), `.git/info/private-names` adds words of your own, and
 
 Every machine updates itself from GitHub releases, hourly (`omaego tick`), so a
 release is how a fix reaches them - not a checkout pulled by hand. Release as
-soon as a change is verified to work: bump `VERSION` in `bin/omaego` and commit
-("Version X.Y.Z"), tag `vX.Y.Z` and push the tag, then update the PKGBUILD's
-`pkgver` and `sha256sums` for the tag's tarball and pin the README install chain
-to the version commit ("Release X.Y.Z: package the tag, pin the install chain
-to it"). Unverified work stays on master: a checkout runs it as
-`X.Y.Z-local.<stamp>`, which the next release replaces.
+soon as a change is verified to work: push it, then
+`gh workflow run release.yml` (and `gh run watch`).
+
+The version lives in the code. master always says the next release, marked
+local: `VERSION = "0.8.2-local"`; a checkout runs as
+`0.8.2-local.<UTC time>`, which the release replaces. The workflow releases
+exactly that version: it drops `-local`, commits and tags `v0.8.2`, publishes
+the release, updates the PKGBUILD and the README's pinned install chain, and
+bumps master to `0.8.3-local`. Never tag or edit those by hand. For a minor or
+major release, set `VERSION` to `0.9.0-local` on master before running it.
 
 ## Verifying changes
 

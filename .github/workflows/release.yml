@@ -1,0 +1,108 @@
+# Release the version that is in the code.
+#
+# master always carries the next release, marked local: VERSION = "0.8.2-local"
+# in bin/omaego. This workflow drops the modifier, commits that as "Version
+# 0.8.2" and tags it v0.8.2, publishes the GitHub release, then points the
+# PKGBUILD and the README's pinned install chain at it and bumps master to the
+# next patch, "0.8.3-local". For a minor or major release, set VERSION to
+# "0.9.0-local" on master first.
+#
+# Every machine's `omaego tick` picks the release up within the hour.
+#
+# Only `stable` exists today. Pre-releases slot in as further modifiers -
+# 0.8.2-rc.1, 0.8.2-edge.<rev> - which sort below 0.8.2 and are never offered
+# as an update to machines on the stable channel.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "What to release"
+        type: choice
+        options: [stable]
+        default: stable
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OMAEGO_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Read the version in the code
+        id: v
+        run: |
+          code=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' bin/omaego)
+          ver=${code%%-*}
+          if ! [[ $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION in bin/omaego is '$code', not X.Y.Z-local"; exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
+            echo "::error::v$ver is already released: set VERSION to the next one, X.Y.Z-local"; exit 1
+          fi
+          IFS=. read -r major minor patch <<<"$ver"
+          {
+            echo "ver=$ver"
+            echo "next=$major.$minor.$((patch + 1))-local"
+            echo "prev=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          } >>"$GITHUB_OUTPUT"
+          echo "releasing $ver (code says $code)"
+
+      - name: Check
+        run: |
+          python3 -m py_compile bin/omaego
+          bash -n install.sh
+
+      - name: Commit and tag the release
+        id: tag
+        env:
+          VER: ${{ steps.v.outputs.ver }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          sed -i "s/^VERSION = \".*\"$/VERSION = \"$VER\"/" bin/omaego
+          said=$(python3 bin/omaego --version | head -1)
+          [ "$said" = "omaego $VER" ] || { echo "::error::the release says '$said'"; exit 1; }
+          git commit -qam "Version $VER"
+          git tag "v$VER"
+          git push origin HEAD:master "v$VER"
+          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+
+      - name: Publish the GitHub release
+        env:
+          VER: ${{ steps.v.outputs.ver }}
+          PREV: ${{ steps.v.outputs.prev }}
+        run: |
+          range="v$VER"; [ -n "$PREV" ] && range="$PREV..v$VER"
+          git log --no-merges --format='- %s' "$range" \
+            | grep -v -E '^- (Version |Release )' >notes.md || true
+          gh release create "v$VER" --title "omaego $VER" --notes-file notes.md --verify-tag
+
+      - name: Package it, pin the install chain, begin the next version
+        env:
+          VER: ${{ steps.v.outputs.ver }}
+          NEXT: ${{ steps.v.outputs.next }}
+          SHA: ${{ steps.tag.outputs.sha }}
+        run: |
+          url="https://github.com/${{ github.repository }}/archive/refs/tags/v$VER.tar.gz"
+          for i in 1 2 3 4 5; do
+            sum=$(curl -sfL "$url" | sha256sum | cut -d' ' -f1) && [ -n "$sum" ] \
+              && [ "$sum" != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ] && break
+            sleep 5
+          done
+          sed -i "s/^pkgver=.*/pkgver=$VER/; s/^pkgrel=.*/pkgrel=1/; s/^sha256sums=.*/sha256sums=('$sum')/" packaging/PKGBUILD
+          sed -i -E "s/git checkout [0-9a-f]{40}/git checkout $SHA/" README.md
+          sed -i "s/^VERSION = \".*\"$/VERSION = \"$NEXT\"/" bin/omaego
+          git commit -qam "Release $VER: package the tag, pin the install chain; begin $NEXT"
+          git push origin HEAD:master
